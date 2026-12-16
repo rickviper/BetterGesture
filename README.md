@@ -289,31 +289,9 @@ pyinstaller --onefile --windowed --icon=icon.ico \
 # Output: dist/main.exe
 ```
 
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Test thoroughly
-5. Submit a pull request
-
 ## License
 
 MIT License - See LICENSE file for details.
-
-## Acknowledgments
-
-- [MediaPipe](https://mediapipe.dev/) - Hand tracking
-- [OpenCV](https://opencv.org/) - Computer vision
-- [PyAutoGUI](https://pyautogui.readthedocs.io/) - Input automation
-- [PyQt6](https://www.qt.io/) - GUI framework
-- [pystray](https://github.com/moses-palmer/pystray) - System tray
-
-## Support
-
-- **Issues**: GitHub Issues
-- **Discussions**: GitHub Discussions
-- **Documentation**: This README
 
 ---
 
