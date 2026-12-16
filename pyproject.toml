@@ -1,0 +1,102 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bettergesture"
+version = "2.0.0"
+description = "Advanced hand gesture control for Windows"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [
+    {name = "BetterGesture Contributors"},
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Desktop Environment",
+    "Topic :: Multimedia :: Video :: Capture",
+]
+dependencies = [
+    "opencv-python>=4.8.0",
+    "mediapipe>=0.10.0",
+    "pyautogui>=0.9.54",
+    "numpy>=1.24.0",
+    "pynput>=1.7.6",
+    "pyyaml>=6.0",
+    "pillow>=10.0.0",
+    "psutil>=5.9.0",
+]
+optional-dependencies = {
+    "dev" = [
+        "pytest>=7.0",
+        "black>=23.0",
+        "flake8>=6.0",
+        "mypy>=1.0",
+    ],
+    "build" = [
+        "pyinstaller>=6.0",
+    ],
+}
+
+[project.entry-points]
+console_scripts = [
+    "bettergesture = main:main",
+]
+gui_scripts = [
+    "bettergesture-gui = main:main",
+]
+
+[project.urls]
+Homepage = "https://github.com/rickviper/BetterGesture"
+Repository = "https://github.com/rickviper/BetterGesture"
+Issues = "https://github.com/rickviper/BetterGesture/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.ico", "*.png", "*.yaml", "*.yml"]
+
+[tool.black]
+line-length = 100
+target-version = ['py38', 'py39', 'py310', 'py311', 'py312']
+include = '\.py$'
+exclude = '''
+/(
+    \.git
+  | \.venv
+  | venv
+  | build
+  | dist
+)/
+'''
+
+[tool.flake8]
+max-line-length = 100
+extend-ignore = ["E203", "W503"]
+exclude = [
+    ".git",
+    "__pycache__",
+    "build",
+    "dist",
+    ".venv",
+    "venv",
+]
+
+[tool.mypy]
+python_version = "3.8"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false
+ignore_missing_imports = true
