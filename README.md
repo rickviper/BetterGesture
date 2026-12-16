@@ -10,14 +10,6 @@ Control your computer with hand gestures using your webcam. BetterGesture uses M
 ![MediaPipe](https://img.shields.io/badge/MediaPipe-Hand%20Tracking-4CAF50?style=for-the-badge)
 ![PyQt6](https://img.shields.io/badge/GUI-PyQt6-41CD52?style=for-the-badge&logo=qt&logoColor=white)
 
-## Screenshots
-
-![BetterGesture Main Window](screenshots/main-window.png)
-![Gesture Editor](screenshots/gesture-editor.png)
-![Settings Panel](screenshots/settings-panel.png)
-
-> 📸 Screenshots coming soon! Add your own screenshots to the `screenshots/` folder.
-
 ## Features
 
 - **10 Predefined Gestures** - Ready to use out of the box
