@@ -9,13 +9,10 @@ import os
 import argparse
 import logging
 import threading
-from pathlib import Path
 
-# Add current directory to path
-sys.path.insert(0, str(Path(__file__).parent))
-
-from config import get_config, ConfigManager
-from gesture_service import GestureService, get_service, stop_service
+from config import get_config, ConfigManager, POSES
+from gesture_service import get_service
+from keymap import KeyMapper
 from system_tray import SystemTray
 
 
@@ -47,7 +44,7 @@ def run_headless(config_manager: ConfigManager, args):
         on_show=lambda: None,  # No GUI to show
         on_hide=lambda: None,
         on_toggle_pause=lambda paused: service.pause() if paused else service.resume(),
-        on_quit=lambda: (service.stop(), tray.stop(), shutdown_event.set()),
+        on_quit=shutdown_event.set,
         on_settings=lambda: None
     )
 
@@ -81,7 +78,6 @@ def run_headless(config_manager: ConfigManager, args):
 
 def run_gui(config_manager: ConfigManager, args):
     """Run with GUI."""
-    import os
     # Set DPI awareness for Windows
     if os.name == 'nt':
         try:
@@ -91,7 +87,7 @@ def run_gui(config_manager: ConfigManager, args):
             pass
     
     from gui import main as gui_main
-    return gui_main()
+    return gui_main(config_manager)
 
 
 def list_gestures(config_manager: ConfigManager):
@@ -103,6 +99,7 @@ def list_gestures(config_manager: ConfigManager):
         keys = KeyMapper.get_key_display_name(gesture.key_mapping) if gesture.key_mapping else "None"
         print(f"  {name}:")
         print(f"    Name: {gesture.name}")
+        print(f"    Pose: {POSES.get(gesture.pose, gesture.pose)}")
         print(f"    Description: {gesture.description}")
         print(f"    Status: {status}")
         print(f"    Keys: {keys}")
@@ -110,10 +107,6 @@ def list_gestures(config_manager: ConfigManager):
         print(f"    Cooldown: {gesture.cooldown}s")
         print(f"    Sensitivity: {gesture.sensitivity}")
         print()
-
-
-# Need to import KeyMapper here for list_gestures
-from keymap import KeyMapper
 
 
 def main():
@@ -178,7 +171,8 @@ Examples:
     # Handle special commands
     if args.reset_config:
         config_manager.config = config_manager._create_default()
-        config_manager.save()
+        if not config_manager.save():
+            return 1
         print("Configuration reset to defaults")
         return 0
 

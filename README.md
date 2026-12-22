@@ -1,298 +1,121 @@
 # BetterGesture
 
-**Advanced Hand Gesture Control for Windows**
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-3279b7?style=flat-square)
+![Python 3.9 or newer](https://img.shields.io/badge/Python-3.9%2B-3776ab?style=flat-square&logo=python&logoColor=white)
+![MediaPipe Hand Landmarker](https://img.shields.io/badge/MediaPipe-Hand%20Landmarker-28705a?style=flat-square)
+![PyQt6](https://img.shields.io/badge/UI-PyQt6-367344?style=flat-square&logo=qt&logoColor=white)
+[![MIT license](https://img.shields.io/badge/License-MIT-fd995c?style=flat-square)](LICENSE)
 
-Control your computer with hand gestures using your webcam. BetterGesture uses MediaPipe for accurate hand tracking and provides 10 predefined gestures that you can customize to any key combination.
+Control a Windows PC with your webcam. Open your palm to pause a video, point to switch windows, or use a pinch to scroll. BetterGesture has ten actions and thirteen hand poses to choose from.
 
-![Python](https://img.shields.io/badge/Python-3.8+-3776AB?style=for-the-badge&logo=python&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white)
-![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
-![MediaPipe](https://img.shields.io/badge/MediaPipe-Hand%20Tracking-4CAF50?style=for-the-badge)
-![PyQt6](https://img.shields.io/badge/GUI-PyQt6-41CD52?style=for-the-badge&logo=qt&logoColor=white)
+## See it in action
 
-## Features
+[![Recorded hand opening twice to pause and resume a sunset driving video](docs/images/demo.webp)](docs/bettergesture-demo.mp4)
 
-- **10 Predefined Gestures** - Ready to use out of the box
-- **Fully Customizable** - Map any gesture to any key combination
-- **Background Service** - Runs even when UI is closed
-- **System Tray Integration** - Minimize to tray, pause/resume from menu
-- **Auto-start** - Launch automatically with Windows
-- **Mouse Control** - Control cursor with pinch gestures
-- **Real-time Preview** - See camera feed with landmark overlay
-- **Advanced Settings** - Camera, tracking, mouse, UI customization
-- **Cross-platform Core** - Works on Windows, Linux, macOS (GUI Windows-only)
+[Watch or download the 13-second MP4](docs/bettergesture-demo.mp4)
 
-## Predefined Gestures
+The first open palm pauses playback. The second resumes it. The demo uses recorded hand footage in slow motion. MediaPipe extracts the landmarks, and BetterGesture recognizes the pose. Only Play/Pause is enabled. The demo sends its Space shortcut to an isolated Qt player through Qt Test, so it doesn't control other windows.
 
-| Gesture | Hand Pose | Default Action | Type |
-|---------|-----------|----------------|------|
-| Play/Pause | Open palm (all fingers extended) | Space | Static |
-| Alt+Tab | Index finger only (pointing) | Alt+Tab | Hold |
-| Volume Up | Thumb up (thumbs up) | Volume Up | Static |
-| Volume Down | Thumb down | Volume Down | Static |
-| Mute | Fist (all fingers closed) | Volume Mute | Static |
-| Next Track | Peace sign (index + middle) | Next Track | Static |
-| Previous Track | Three fingers (index, middle, ring) | Previous Track | Static |
-| Screenshot | Thumb + index + middle tips touching | Win+Shift+S | Static |
-| Mouse Mode Toggle | Call sign (thumb + pinky) | Toggle Mouse Mode | Toggle |
-| Scroll Mode | Pinch (thumb + index) hold | Scroll with hand movement | Hold |
+## Windows setup
 
-## Installation
+You'll need a webcam and 64-bit Python 3.9 or newer on PATH. The first install needs internet access. From PowerShell in the project folder, run
 
-### Requirements
-
-- Python 3.8+
-- Windows 10/11
-- Webcam
-
-### Quick Start
-
-```bash
-# Clone or download the repository
-cd BetterGesture
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run with GUI
-python main.py
-
-# Or use the Windows launcher
-run.bat
+```powershell
+.\setup.bat
+.\run.bat
 ```
 
-### Development Install
+You can also double-click **run.bat** to set up and launch the app in one step. Setup installs BetterGesture into `.venv`, checks the dependencies, and loads the hand tracking model without opening the camera. Run **setup.bat** again after updating the project to refresh the installed commands.
 
-```bash
-# Create virtual environment
-python -m venv venv
-venv\Scripts\activate
+If the model is missing, BetterGesture downloads and verifies it, then caches it at `%LOCALAPPDATA%\BetterGesture\hand_landmarker.task`. For offline use, put a compatible `hand_landmarker.task` in the project directory before starting the service.
 
-# Install in development mode
-pip install -e .
-```
+### First run
 
-## Usage
+1. The service starts automatically by default. If the status reads **OFFLINE**, click **Start service**.
+2. Focus a video player that uses Space for play and pause. Keep your hand visible, palm facing the camera with all five fingers spread.
+3. Hold briefly, lower your hand, then repeat after the cooldown to resume. The shortcut goes to the focused application.
+4. Select **Pause** to suspend recognition or **Stop service** to release the camera. Closing the window minimizes it to the tray by default. Choose **File → Exit** to quit.
 
-### GUI Mode (Default)
+## Interface
 
-Run `python main.py` to launch the graphical interface:
+![BetterGesture dashboard with ten gesture mappings, service controls, camera preview and statistics](docs/images/dashboard.png)
 
-1. **Start Service** - Begin gesture recognition
-2. **Camera Preview** - See your hand with landmarks
-3. **Gesture List** - Double-click any gesture to customize
-4. **Statistics** - Monitor FPS, triggered gestures, uptime
-5. **Settings** - Configure camera, tracking, mouse, UI
+| Gesture editor | Mouse settings |
+| --- | --- |
+| ![Editor for hand pose, shortcut, behavior, cooldown and sensitivity](docs/images/gesture-editor.png) | ![Mouse controls for smoothing, click distance, confirmation frames and scroll speed](docs/images/settings.png) |
 
-### Background/Headless Mode
+Double-click a mapping to change its **Hand pose**. Choosing a pose already assigned to another action prompts you to swap the two poses. Their shortcuts stay in place. Three additional poses are available by default — index and pinky, four fingers with the thumb tucked, and thumb out with index up.
 
-Run without GUI for minimal resource usage:
+Enter a shortcut or select **Capture Keys** and press a combination. Escape cancels capture. **Test Mapping** sends the shortcut immediately. Select **OK** to save.
 
-```bash
-python main.py --headless
-```
+## Default gestures
 
-The service runs in the background with system tray icon.
+| Action | Pose | Output |
+| --- | --- | --- |
+| Play/Pause | Open palm with all five fingers extended | Space |
+| Switch windows | Index only | Hold Alt+Tab |
+| Volume up | Thumb up, fingers curled | Volume Up |
+| Volume down | Thumb down, fingers curled | Volume Down |
+| Mute/Unmute | Closed fist with thumb tucked | Volume Mute |
+| Next track | Index and middle only | Next Track |
+| Previous track | Index, middle and ring only | Previous Track |
+| Screenshot | Thumb, index and middle tips together, ring and pinky curled | Win+Shift+S |
+| Mouse mode | Thumb and pinky only | Toggle pointer control |
+| Scroll | Thumb and index touching, other three fingers raised | Move vertically in mouse mode |
 
-### Other Commands
+In mouse mode, move your index fingertip to move the cursor. Pinch your thumb to your middle finger for a left click or to your ring finger for a right click. Repeat the thumb-and-pinky gesture to return to keyboard mode. Leave the two mouse actions' shortcuts blank to use their built-in behavior.
 
-```bash
-# List all gestures
-python main.py --list-gestures
+### Recognition and sensitivity
 
-# Reset configuration
-python main.py --reset-config
+BetterGesture scales its thresholds to palm size and checks consecutive frames before triggering a pose. Higher **Sensitivity** reduces the number of frames needed. Lower it if brief movements trigger shortcuts. **Cooldown** sets the minimum time between activations.
 
-# Custom config file
-python main.py --config my_config.yaml
+- **Static** sends the shortcut once per distinct pose.
+- **Hold** keeps the keys down while the pose is present and releases them on tracking loss.
+- **Toggle** alternates between holding and releasing the shortcut on successive activations.
 
-# Debug logging
-python main.py --log-level DEBUG --log-file debug.log
-```
+## Configuration and commands
 
-## Customizing Gestures
-
-### Via GUI
-
-1. Open BetterGesture
-2. Go to the **Gestures** panel on the left
-3. Double-click any gesture to edit
-4. Click **Capture Keys** and press your desired key combination
-5. Adjust behavior (Static/Hold/Toggle), cooldown, sensitivity
-6. Click **OK** to save
-
-### Via Config File
-
-Edit `config.yaml` (located in `%APPDATA%\BetterGesture\`):
+Settings are saved in `%APPDATA%\BetterGesture\config.yaml`. Existing profiles without a `pose` field inherit the preset poses. Each pose should be assigned only once. For example, to change Play/Pause to the index-and-pinky pose, use this partial profile.
 
 ```yaml
 gestures:
   play_pause:
-    name: "Play/Pause"
-    description: "Open palm - Toggle media playback"
-    enabled: true
-    key_mapping: "space"
-    gesture_type: "static"
+    pose: rock_on
+    key_mapping: ctrl+shift+p
+    gesture_type: static
     cooldown: 1.0
     sensitivity: 0.7
 ```
 
-### Key Mapping Format
+Run these from the project folder. You can combine `--config` with other options.
 
-- Single key: `space`, `enter`, `tab`, `escape`
-- Combinations: `ctrl+shift+t`, `alt+tab`, `win+shift+s`
-- Special keys: `volumeup`, `volumedown`, `volumemute`, `playpause`, `nexttrack`, `prevtrack`
-- Function keys: `f1` through `f24`
-
-### Gesture Types
-
-- **Static** - Triggers once when gesture is detected
-- **Hold** - Continuously triggers while gesture is held
-- **Toggle** - Switches on/off each time gesture is detected
-
-## Advanced Configuration
-
-### Camera Settings
-
-```yaml
-camera:
-  device_index: 0        # Camera index (0 = default)
-  width: 640             # Frame width
-  height: 480            # Frame height
-  fps: 30                # Target FPS
-  backend: "CAP_DSHOW"   # Camera backend (CAP_DSHOW, CAP_MSMF, CAP_V4L2)
+```powershell
+.\run.bat --list-gestures
+.\run.bat --config my_config.yaml
+.\run.bat --headless
+.\run.bat --log-level DEBUG --log-file debug.log
 ```
 
-### Tracking Settings
-
-```yaml
-tracking:
-  max_hands: 1                    # Number of hands to track
-  min_detection_confidence: 0.7   # Detection confidence threshold
-  min_tracking_confidence: 0.5    # Tracking confidence threshold
-  model_complexity: 1             # 0=Light, 1=Full, 2=Heavy
-```
-
-### Mouse Control Settings
-
-```yaml
-mouse:
-  enabled: true               # Enable mouse control
-  smoothing_factor: 0.25      # Cursor smoothing (0.1-0.9)
-  click_threshold: 0.045      # Pinch distance for click
-  click_frames_required: 2    # Frames to confirm click
-  scroll_sensitivity: 1.0     # Scroll speed multiplier
-  dead_zone: 0.02             # Center dead zone
-```
-
-### UI Settings
-
-```yaml
-ui:
-  show_preview: true      # Show camera preview
-  show_landmarks: true    # Show hand landmarks
-  show_gesture_name: true # Show detected gesture name
-  show_fps: true          # Show FPS counter
-  preview_scale: 0.8      # Preview window scale
-  theme: "dark"           # dark, light, system
-```
-
-## System Tray
-
-When minimized, BetterGesture runs in the system tray:
-
-- **Left-click** - Restore window
-- **Right-click** - Context menu:
-  - Show Window
-  - Pause/Resume
-  - Settings
-  - Quit
-
-## Performance Tips
-
-1. **Lower camera resolution** (640x480 or 320x240) for better FPS
-2. **Use CAP_DSHOW backend** on Windows for lowest latency
-3. **Enable Performance Mode** in settings for reduced processing
-4. **Adjust detection confidence** - higher = more accurate but slower
-5. **Close other camera applications** to avoid conflicts
+To reset one profile, run `.\run.bat --config my_config.yaml --reset-config`. This overwrites the specified file. **Reset all** in the dashboard restores gesture defaults while retaining camera and UI settings.
 
 ## Troubleshooting
 
-### Camera not detected
-- Check camera index in settings (try 0, 1, 2...)
-- Ensure no other app is using the camera
-- Try different backend (CAP_MSMF, CAP_V4L2)
+- **Camera unavailable** — Close other camera apps. Under **Settings → Camera**, check the device index and test another backend such as CAP_MSMF. Stop the service before running the camera test.
+- **Slow preview** — Try 640×480 and one hand. **Settings → Advanced → Performance Mode** limits the preview to about 15 updates per second. Recognition continues on the processing thread.
+- **Missed gestures** — Keep your wrist and fingertips in frame, face the camera, and use even lighting. Check that the action is enabled and the cooldown has elapsed.
+- **Missing model** — Run `.\.venv\Scripts\python.exe test_install.py --model` to check dependencies and load the model without using the webcam.
 
-### Low FPS / Lag
-- Reduce camera resolution
-- Lower model complexity to 0 (Light)
-- Enable Performance Mode
-- Check CPU usage in Task Manager
+## Development
 
-### Gestures not triggering
-- Ensure good lighting
-- Keep hand clearly visible in frame
-- Adjust sensitivity in gesture settings
-- Check cooldown isn't too long
-
-### Keys not working
-- Some apps block simulated keys (run as admin)
-- Test with "Test Mapping" button in gesture editor
-- Check key mapping format
-
-### Auto-start not working
-- Run as administrator once to create shortcut
-- Check Windows Startup folder: `shell:startup`
-- Verify shortcut target is correct
-
-## Architecture
-
-```
-BetterGesture/
-├── main.py              # Entry point
-├── config.py            # Configuration management
-├── gestures.py          # Gesture recognition engine
-├── keymap.py            # Key mapping & execution
-├── gesture_service.py   # Background service
-├── system_tray.py       # System tray integration
-├── gui.py               # PyQt6 GUI application
-├── requirements.txt     # Dependencies
-└── run.bat             # Windows launcher
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe main.py
 ```
 
-### Core Components
+The tests use synthetic landmarks, temporary configuration files, isolated input calls, and offscreen Qt widgets. For hardware verification, check tracking, pause and resume, camera release, and tray exit on a Windows desktop with a webcam.
 
-- **ConfigManager** - YAML-based configuration with defaults
-- **GestureRecognizer** - MediaPipe-based hand landmark analysis
-- **GestureEngine** - High-level gesture detection with cooldowns
-- **KeyMapper** - Parses and executes key combinations
-- **MouseController** - Smooth cursor control with pinch gestures
-- **GestureService** - Threaded background processing
-- **SystemTray** - Windows system tray integration
+## License and demo credits
 
-## Building Executable
-
-```bash
-# Install PyInstaller
-pip install pyinstaller
-
-# Build single executable
-pyinstaller --onefile --windowed --icon=icon.ico \
-  --add-data "config.py;." \
-  --add-data "gestures.py;." \
-  --add-data "keymap.py;." \
-  --add-data "gesture_service.py;." \
-  --add-data "system_tray.py;." \
-  --add-data "gui.py;." \
-  main.py
-
-# Output: dist/main.exe
-```
-
-## License
-
-MIT License - See LICENSE file for details.
-
----
-
-**BetterGesture** - Control your computer with a wave of your hand! ✋
+BetterGesture is available under the [MIT license](LICENSE). The demo uses a cropped, slowed and looped excerpt of [OpenCV Zoo's palm detection footage](https://github.com/opencv/opencv_zoo/tree/main/models/palm_detection_mediapipe/example_outputs) under the [Apache License 2.0](docs/OpenCV-LICENSE.txt). The detection boxes in that excerpt are part of the original footage.

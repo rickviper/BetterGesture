@@ -6,10 +6,10 @@ import sys
 import importlib
 
 
-def test_imports():
+def check_imports():
     """Test all required imports."""
     modules = [
-        ('cv2', 'opencv-python'),
+        ('cv2', 'opencv-contrib-python'),
         ('mediapipe', 'mediapipe'),
         ('pyautogui', 'pyautogui'),
         ('numpy', 'numpy'),
@@ -35,13 +35,13 @@ def test_imports():
     return failed
 
 
-def test_config():
+def check_config():
     """Test configuration system."""
     print("\nTesting configuration...")
     try:
-        from config import get_config, ConfigManager
+        from config import get_config
         config = get_config()
-        print(f"  [OK] Config loaded")
+        print("  [OK] Config loaded")
         print(f"  [OK] Gestures: {len(config.config.gestures)}")
         for name, g in config.config.gestures.items():
             print(f"    - {name}: {g.name} -> {g.key_mapping}")
@@ -51,20 +51,20 @@ def test_config():
         return False
 
 
-def test_gestures():
+def check_gestures():
     """Test gesture recognition."""
     print("\nTesting gesture recognition...")
     try:
-        from gestures import GestureRecognizer, HandLandmarks, FingerState
-        recognizer = GestureRecognizer()
-        print(f"  [OK] GestureRecognizer created")
+        from gestures import GestureRecognizer
+        GestureRecognizer()
+        print("  [OK] GestureRecognizer created")
         return True
     except Exception as e:
         print(f"  [FAIL] Gesture error: {e}")
         return False
 
 
-def test_keymap():
+def check_keymap():
     """Test key mapping."""
     print("\nTesting key mapping...")
     try:
@@ -85,6 +85,8 @@ def test_keymap():
             parsed = mapper.parse_key_mapping(case)
             display = mapper.get_key_display_name(case)
             valid, error = mapper.validate_mapping(case)
+            if not valid or not parsed:
+                raise ValueError(error or case)
             print(f"  [OK] '{case}' -> {parsed} -> '{display}' (valid: {valid})")
 
         return True
@@ -93,7 +95,7 @@ def test_keymap():
         return False
 
 
-def test_service():
+def check_service():
     """Test service creation."""
     print("\nTesting service...")
     try:
@@ -101,7 +103,13 @@ def test_service():
         from config import ConfigManager
         config = ConfigManager()
         service = GestureService(config_manager=config)
-        print(f"  [OK] GestureService created")
+        if "--model" in sys.argv:
+            try:
+                service._init_mediapipe()
+                print("  [OK] Hand landmarker loaded")
+            finally:
+                service._cleanup()
+        print("  [OK] GestureService created")
         return True
     except Exception as e:
         print(f"  [FAIL] Service error: {e}")
@@ -116,17 +124,17 @@ def main():
     all_passed = True
 
     # Test imports
-    failed = test_imports()
+    failed = check_imports()
     if failed:
         print(f"\nMissing packages: {', '.join(failed)}")
         print("Run: pip install -r requirements.txt")
         all_passed = False
 
     # Test modules
-    all_passed &= test_config()
-    all_passed &= test_gestures()
-    all_passed &= test_keymap()
-    all_passed &= test_service()
+    all_passed &= check_config()
+    all_passed &= check_gestures()
+    all_passed &= check_keymap()
+    all_passed &= check_service()
 
     print("\n" + "=" * 50)
     if all_passed:

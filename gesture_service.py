@@ -8,15 +8,17 @@ import numpy as np
 import time
 import threading
 import logging
-import sys
+import tempfile
+import urllib.request
+import hashlib
 import os
 from pathlib import Path
 from typing import Optional, Callable, Dict, Any
 from dataclasses import dataclass
 
-from config import get_config, ConfigManager, AppConfig
-from gestures import GestureRecognizer, GestureEngine, HandLandmarks
-from keymap import get_key_mapper, get_mouse_controller, KeyMapper, MouseController
+from config import get_config, ConfigManager
+from gestures import GestureEngine, HandLandmarks
+from keymap import get_key_mapper, MouseController
 
 
 @dataclass
@@ -46,22 +48,20 @@ class GestureService:
         self.on_error = on_error
 
         # Components
-        self.recognizer = GestureRecognizer()
         self.engine = GestureEngine(self.config)
         self.key_mapper = get_key_mapper()
-        self.mouse_controller = get_mouse_controller(self.config.config)
+        self.mouse_controller = MouseController(self.config.config)
 
         # MediaPipe (new Tasks API)
         self.landmarker = None
         self.cap = None
-        self._latest_result = None
-        self._result_lock = threading.Lock()
+        self._click_frames = {"left": 0, "right": 0}
 
         # Threading
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
         # State
         self.running = False
@@ -86,6 +86,8 @@ class GestureService:
     def _init_mediapipe(self):
         """Initialize MediaPipe Hand Landmarker using Tasks API."""
         try:
+            import mediapipe as mp
+            self._mp = mp
             from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions, RunningMode
             from mediapipe.tasks.python import BaseOptions
 
@@ -100,13 +102,10 @@ class GestureService:
                 min_hand_detection_confidence=tracking.min_detection_confidence,
                 min_hand_presence_confidence=tracking.min_tracking_confidence,
                 min_tracking_confidence=tracking.min_tracking_confidence,
-                running_mode=RunningMode.LIVE_STREAM,
-                result_callback=self._on_landmark_result
+                running_mode=RunningMode.VIDEO
             )
 
             self.landmarker = HandLandmarker.create_from_options(options)
-            self._mp_drawing = None  # We'll draw manually for performance
-            self._running_mode = RunningMode
             logging.info("MediaPipe Hand Landmarker initialized")
 
         except Exception as e:
@@ -123,14 +122,25 @@ class GestureService:
         if model_file.exists():
             return str(model_file)
 
-        # Fallback: download or use default
-        # For now, we'll use a relative path that might work
-        return "hand_landmarker.task"
+        cache = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BetterGesture"
+        for path in (Path("hand_landmarker.task"), cache / "hand_landmarker.task"):
+            if path.is_file():
+                return str(path.resolve())
 
-    def _on_landmark_result(self, result, image, timestamp_ms):
-        """Callback for landmark detection results."""
-        with self._result_lock:
-            self._latest_result = result
+        cache.mkdir(parents=True, exist_ok=True)
+        url = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+               "hand_landmarker/float16/1/hand_landmarker.task")
+        target = cache / "hand_landmarker.task"
+        with urllib.request.urlopen(url, timeout=20) as response:
+            model = response.read(8_000_000)
+        if hashlib.sha256(model).hexdigest() != (
+            "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+        ):
+            raise ValueError("Downloaded hand landmarker model failed validation")
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as tmp:
+            tmp.write(model)
+        Path(tmp.name).replace(target)
+        return str(target)
 
     def _init_camera(self) -> bool:
         """Initialize camera capture with automatic backend fallback."""
@@ -225,6 +235,7 @@ class GestureService:
             return True
 
         try:
+            self.update_config()
             # Initialize MediaPipe
             self._init_mediapipe()
 
@@ -232,11 +243,13 @@ class GestureService:
             if not self._init_camera():
                 error_msg = "No camera found. Please connect a webcam and ensure it's not being used by another application."
                 self._log(error_msg, logging.ERROR)
+                self._cleanup()
                 self._notify_error(error_msg)
                 return False
 
             # Reset state
             self._stop_event.clear()
+            self.paused = False
             self._pause_event.clear()
             self.stats = ServiceStats()
             self.stats.start_time = time.time()
@@ -245,14 +258,15 @@ class GestureService:
 
             # Start processing thread
             self._thread = threading.Thread(target=self._run_loop, daemon=True)
-            self._thread.start()
-
             self.running = True
+            self._thread.start()
             self._log("Gesture service started")
             return True
 
         except Exception as e:
             self._log(f"Failed to start service: {e}", logging.ERROR)
+            self.running = False
+            self._cleanup()
             self._notify_error(str(e))
             return False
 
@@ -263,23 +277,21 @@ class GestureService:
 
         self._stop_event.set()
 
-        # Release camera first to unblock cap.read() in the thread
-        if self.cap:
-            self.cap.release()
-            self.cap = None
-
-        if self._thread and self._thread.is_alive():
+        with self._lock:
+            self._reset_input()
+        if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=2.0)
-
-        self._cleanup()
-        self.running = False
+            if self._thread.is_alive():
+                self._log("Still waiting for camera shutdown", logging.WARNING)
+                return
         self._log("Gesture service stopped")
 
     def pause(self):
         """Pause gesture processing (keep camera running)."""
         self.paused = True
         self._pause_event.set()
-        self.key_mapper.release_all()
+        with self._lock:
+            self._reset_input()
         self._log("Gesture service paused")
 
     def resume(self):
@@ -303,139 +315,108 @@ class GestureService:
         """Set callback for mouse mode changes."""
         self._mode_callback = callback
 
-    def _cleanup(self):
-        """Clean up resources."""
-        self.key_mapper.release_all()
+    def reset_actions(self):
+        with self._lock:
+            self._reset_input()
 
-        if self.cap:
+    def _reset_input(self):
+        self.key_mapper.release_all()
+        self.engine.reset()
+        self.mouse_mode = False
+        self.last_hand_y = None
+        self._click_frames = {"left": 0, "right": 0}
+
+    def _cleanup(self):
+        with self._lock:
+            self._reset_input()
+        if self.cap is not None:
             self.cap.release()
             self.cap = None
-
-        if self.landmarker:
+        if self.landmarker is not None:
             self.landmarker.close()
             self.landmarker = None
 
-        cv2.destroyAllWindows()
-
     def _run_loop(self):
-        """Main processing loop (runs in background thread)."""
-        timestamp = 0
-
-        while not self._stop_event.is_set():
-            # Handle pause
-            if self._pause_event.is_set():
-                time.sleep(0.1)
-                continue
-
-            # Capture frame
-            ret, frame = self.cap.read()
-            if not ret:
-                self._log("Failed to read frame", logging.WARNING)
-                time.sleep(0.01)
-                continue
-
-            # Process frame
-            try:
-                # Convert to RGB for MediaPipe
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-                # Create MediaPipe Image
-                from mediapipe.tasks.python.vision import Image, ImageFormat
-                mp_image = Image(ImageFormat.SRGB, rgb)
-
-                # Send to landmarker (async)
-                timestamp += 1
-                self.landmarker.detect_async(mp_image, timestamp)
-
-                # Get latest result
-                with self._result_lock:
-                    result = self._latest_result
-
-                # Draw landmarks and process gestures
-                if result and result.hand_landmarks:
-                    frame = self._process_landmarks(frame, result)
-
-                # Send frame to UI callback
-                if self._frame_callback:
-                    self._frame_callback(frame)
-
-            except Exception as e:
-                self.stats.errors += 1
-                self._log(f"Frame processing error: {e}", logging.ERROR)
-
-            # Update stats
-            self._update_stats()
-
-            # Small delay to prevent CPU spinning
-            time.sleep(0.001)
+        """Keep capture and native resource cleanup on the same worker."""
+        timestamp = -1
+        try:
+            while not self._stop_event.is_set():
+                if self._pause_event.is_set():
+                    self._stop_event.wait(0.05)
+                    continue
+                try:
+                    ret, frame = self.cap.read()
+                    if not ret or frame is None:
+                        raise RuntimeError("Failed to read camera frame")
+                    frame = cv2.flip(frame, 1)
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+                    timestamp = max(timestamp + 1, time.monotonic_ns() // 1_000_000)
+                    result = self.landmarker.detect_for_video(image, timestamp)
+                    with self._lock:
+                        if self._pause_event.is_set() or self._stop_event.is_set():
+                            continue
+                        self._process_landmarks(frame, result)
+                    callback = self._frame_callback
+                    if callback and self.config.config.ui.show_preview:
+                        scale = self.config.config.ui.preview_scale
+                        if scale != 1.0:
+                            frame = cv2.resize(frame, None, fx=scale, fy=scale)
+                        callback(frame)
+                    self._update_stats()
+                except Exception as error:
+                    self.stats.errors += 1
+                    with self._lock:
+                        self._reset_input()
+                    self._log(f"Frame processing error: {error}", logging.ERROR)
+                    self._stop_event.wait(0.1)
+        finally:
+            self._cleanup()
+            self.running = False
 
     def _process_landmarks(self, frame: np.ndarray, result) -> np.ndarray:
-        """Process hand landmarks and detect gestures."""
-        # Flip for mirror view
-        frame = cv2.flip(frame, 1)
+        """Dispatch actions once per camera frame, including frames with no hands."""
+        hands = []
+        for index, points in enumerate(result.hand_landmarks):
+            labels = result.handedness[index] if index < len(result.handedness) else []
+            hands.append(HandLandmarks(
+                landmarks=[(lm.x, lm.y, lm.z) for lm in points],
+                handedness=labels[0].category_name if labels else "Right",
+                confidence=labels[0].score if labels else 1.0,
+            ))
 
-        # Draw landmarks if enabled
-        if self.config.config.ui.show_landmarks and result.hand_landmarks:
+        actions = self.engine.detect_frame(hands)
+        if actions["toggle_state"] != self.mouse_mode:
+            self.mouse_mode = actions["toggle_state"]
+            if self._mode_callback:
+                self._mode_callback(self.mouse_mode)
+
+        success = self.key_mapper.sync_held_mappings(self.engine.active_mappings.values())
+        for triggered in actions["triggered"]:
+            self._execute_gesture(triggered, success)
+
+        if self.mouse_mode and "fingers" in actions:
+            self._handle_mouse_control(hands[0], actions, frame)
+        else:
+            self.last_hand_y = None
+            self._click_frames = {"left": 0, "right": 0}
+
+        self.stats.frames_processed += 1
+        ui = self.config.config.ui
+        if not self._frame_callback or not ui.show_preview:
+            return frame
+        if ui.show_landmarks:
             self._draw_landmarks(frame, result.hand_landmarks)
-
-        # Process each detected hand
-        for hand_landmarks in result.hand_landmarks:
-            # Get handedness
-            handedness = "Right"
-            if result.handedness:
-                handedness = result.handedness[0][0].category_name
-
-            confidence = 1.0
-            if result.handedness:
-                confidence = result.handedness[0][0].score
-
-            # Convert to our format
-            landmarks = []
-            for lm in hand_landmarks:
-                landmarks.append((lm.x, lm.y, lm.z))
-
-            hand = HandLandmarks(
-                landmarks=landmarks,
-                handedness=handedness,
-                confidence=confidence
-            )
-
-            # Detect gestures
-            results_dict = self.engine.detect_gestures(hand)
-
-            # Handle triggered gestures
-            for triggered in results_dict['triggered']:
-                self._execute_gesture(triggered)
-
-            # Handle mouse mode toggle
-            if 'toggle_state' in results_dict:
-                self.mouse_mode = results_dict['toggle_state']
-                if self._mode_callback:
-                    self._mode_callback(self.mouse_mode)
-
-            # Handle mouse control
-            if self.mouse_mode:
-                self._handle_mouse_control(hand, results_dict, frame)
-
-            # Show gesture name on frame
-            if self.config.config.ui.show_gesture_name and results_dict['static_gesture']:
-                cv2.putText(frame, results_dict['static_gesture'],
-                            (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-
-        # Show mode indicator
-        if self.config.config.ui.show_gesture_name:
-            mode_text = "Mouse Mode" if self.mouse_mode else "Keyboard Mode"
-            color = (0, 255, 0) if self.mouse_mode else (255, 0, 0)
-            cv2.putText(frame, mode_text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX,
-                        1, color, 2)
-
-        # Show FPS
-        if self.config.config.ui.show_fps:
+        if ui.show_gesture_name:
+            if actions["static_gesture"]:
+                cv2.putText(frame, actions["static_gesture"], (10, 60),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+            mode = "Mouse Mode" if self.mouse_mode else "Keyboard Mode"
+            cv2.putText(frame, mode, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+        if ui.show_fps:
             cv2.putText(frame, f"FPS: {self.stats.last_fps:.1f}",
                         (10, frame.shape[0] - 20), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, (255, 255, 255), 1)
-
-        self.stats.frames_processed += 1
         return frame
 
     def _draw_landmarks(self, frame: np.ndarray, hand_landmarks_list):
@@ -450,7 +431,7 @@ class GestureService:
             (5, 9), (9, 10), (10, 11), (11, 12),  # middle
             (9, 13), (13, 14), (14, 15), (15, 16),  # ring
             (13, 17), (17, 18), (18, 19), (19, 20),  # pinky
-            (0, 17), (5, 9), (9, 13), (13, 17)  # palm
+            (0, 17)  # palm
         ]
 
         for hand_landmarks in hand_landmarks_list:
@@ -479,17 +460,13 @@ class GestureService:
         index_tip = hand.get_point(8)  # INDEX_TIP
         self.mouse_controller.move_to(index_tip[0], index_tip[1])
 
-        # Left click (thumb + middle pinch)
-        if results['left_click']:
-            if self.mouse_controller.click('left'):
-                cv2.putText(frame, "LEFT CLICK", (10, 90),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-
-        # Right click (thumb + ring pinch)
-        if results['right_click']:
-            if self.mouse_controller.click('right'):
-                cv2.putText(frame, "RIGHT CLICK", (10, 120),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        for button in self._click_frames:
+            if results[button + "_click"] and not results["scroll_pinch"]:
+                self._click_frames[button] += 1
+                if self._click_frames[button] == mouse_cfg.click_frames_required:
+                    self.mouse_controller.click(button)
+            else:
+                self._click_frames[button] = 0
 
         # Scroll (pinch + vertical movement)
         if results['scroll_pinch'] and self.last_hand_y is not None:
@@ -499,7 +476,7 @@ class GestureService:
 
         self.last_hand_y = hand.get_point(8)[1] if results['scroll_pinch'] else None
 
-    def _execute_gesture(self, triggered: Dict[str, Any]):
+    def _execute_gesture(self, triggered: Dict[str, Any], success: bool):
         """Execute a triggered gesture action."""
         name = triggered['name']
         key_mapping = triggered['key_mapping']
@@ -510,19 +487,8 @@ class GestureService:
 
         self._log(f"Gesture triggered: {name} -> {key_mapping}")
 
-        success = False
-
-        if gesture_cfg.gesture_type == "hold":
-            # For hold gestures, press and hold
-            if key_mapping:
-                success = self.key_mapper.hold_key_mapping(key_mapping, True)
-        elif gesture_cfg.gesture_type == "toggle":
-            # Toggle is handled separately
-            pass
-        else:
-            # Static gesture - single press
-            if key_mapping:
-                success = self.key_mapper.execute_key_mapping(key_mapping)
+        if gesture_cfg.gesture_type == "static" and key_mapping:
+            success = self.key_mapper.execute_key_mapping(key_mapping)
 
         if success:
             self.stats.gestures_triggered += 1
@@ -580,7 +546,10 @@ class GestureService:
 
     def update_config(self):
         """Update internal config from manager."""
-        self.recognizer.set_sensitivity(0.5)  # Will be updated per-gesture
+        camera = self.config.config.camera
+        self.camera_index = camera.device_index
+        self.camera_width = camera.width
+        self.camera_height = camera.height
         self.mouse_controller.config = self.config.config
 
 

@@ -8,7 +8,8 @@ from typing import List, Tuple, Optional, Dict, Any
 from dataclasses import dataclass
 from enum import Enum
 import numpy as np
-import mediapipe as mp
+
+from config import ConfigManager
 
 
 class GestureType(Enum):
@@ -106,13 +107,11 @@ class GestureRecognizer:
 
     def __init__(self, sensitivity: float = 0.5):
         self.sensitivity = sensitivity
-        self.history: List[FingerState] = []
-        self.max_history = 5
 
         # Adaptive thresholds based on sensitivity
         self._update_thresholds()
 
-    def _update_thresholds(self):
+    def _update_thresholds(self) -> None:
         """Update detection thresholds based on sensitivity."""
         base_extension = 0.03
         base_flexion = 0.025
@@ -121,9 +120,9 @@ class GestureRecognizer:
         # Higher sensitivity = easier to trigger
         factor = 1.0 + (self.sensitivity - 0.5) * 0.5
 
-        self.extension_threshold = base_extension * factor
-        self.flexion_threshold = base_flexion * factor
-        self.pinch_threshold = base_pinch / factor  # Lower threshold = easier pinch
+        self.extension_threshold = base_extension / factor
+        self.flexion_threshold = base_flexion / factor
+        self.pinch_threshold = base_pinch * factor
         self.scroll_pinch_threshold = self.pinch_threshold * 1.2
 
     def set_sensitivity(self, sensitivity: float):
@@ -143,42 +142,30 @@ class GestureRecognizer:
         Determine which fingers are extended using multiple detection methods.
         More robust than simple tip vs pip comparison.
         """
-        # Method 1: Tip vs PIP joint (primary)
-        # Method 2: Tip vs MCP joint (secondary)
-        # Method 3: Angle-based detection (for edge cases)
+        # Scale distances using the palm, which changes less than the fingertips.
+        span = max(hand.distance(5, 17), hand.distance(0, 9))
+        scale = max(0.25, min(2.5, span / 0.20))
+        self._update_thresholds()
+        self.extension_threshold *= scale
+        self.flexion_threshold *= scale
+        self.pinch_threshold *= scale
+        self.scroll_pinch_threshold *= scale
 
-        # Thumb: special case - compare tip to IP joint horizontally
-        # For right hand: tip.x < ip.x means extended
-        # For left hand: tip.x > ip.x means extended
-        thumb_tip = hand.get_point(self.THUMB_TIP)
-        thumb_ip = hand.get_point(self.THUMB_IP)
-        thumb_mcp = hand.get_point(self.THUMB_MCP)
+        points = hand.landmarks
+        # The handedness label can flip when the palm turns. Measure outward
+        # extension relative to the index and pinky knuckles in the image.
+        direction = 1 if points[5][0] > points[17][0] else -1
+        thumb_x = direction * (points[4][0] - points[3][0])
+        spread = direction * (points[4][0] - points[5][0])
+        thumb = (thumb_x > self.extension_threshold and spread > self.extension_threshold
+                 or spread > 2.5 * self.extension_threshold and thumb_x > 0)
 
-        if hand.handedness == "Right":
-            thumb_extended = thumb_tip[0] < thumb_ip[0] - self.extension_threshold
-        else:
-            thumb_extended = thumb_tip[0] > thumb_ip[0] + self.extension_threshold
+        def raised(tip: int) -> bool:
+            y = points[tip][1]
+            return (y < points[tip - 2][1] - self.extension_threshold and
+                    y < points[tip - 3][1] - self.flexion_threshold)
 
-        # Other fingers: tip.y < pip.y means extended (y is inverted in image coords)
-        index_extended = hand.get_point(self.INDEX_TIP)[1] < hand.get_point(self.INDEX_PIP)[1] - self.extension_threshold
-        middle_extended = hand.get_point(self.MIDDLE_TIP)[1] < hand.get_point(self.MIDDLE_PIP)[1] - self.extension_threshold
-        ring_extended = hand.get_point(self.RING_TIP)[1] < hand.get_point(self.RING_PIP)[1] - self.extension_threshold
-        pinky_extended = hand.get_point(self.PINKY_TIP)[1] < hand.get_point(self.PINKY_PIP)[1] - self.extension_threshold
-
-        # Secondary check: tip vs MCP for confirmation
-        index_confirmed = hand.get_point(self.INDEX_TIP)[1] < hand.get_point(self.INDEX_MCP)[1] - self.flexion_threshold
-        middle_confirmed = hand.get_point(self.MIDDLE_TIP)[1] < hand.get_point(self.MIDDLE_MCP)[1] - self.flexion_threshold
-        ring_confirmed = hand.get_point(self.RING_TIP)[1] < hand.get_point(self.RING_MCP)[1] - self.flexion_threshold
-        pinky_confirmed = hand.get_point(self.PINKY_TIP)[1] < hand.get_point(self.PINKY_MCP)[1] - self.flexion_threshold
-
-        # Combine: require both primary and secondary for robustness
-        return FingerState(
-            thumb=thumb_extended,
-            index=index_extended and index_confirmed,
-            middle=middle_extended and middle_confirmed,
-            ring=ring_extended and ring_confirmed,
-            pinky=pinky_extended and pinky_confirmed
-        )
+        return FingerState(thumb, raised(8), raised(12), raised(16), raised(20))
 
     def is_pinch(self, hand: HandLandmarks, thumb_finger: int = 8) -> bool:
         """Check if thumb and specified finger are pinching."""
@@ -200,93 +187,50 @@ class GestureRecognizer:
         """Check for scroll pinch (slightly larger threshold)."""
         return hand.distance(self.THUMB_TIP, self.INDEX_TIP) < self.scroll_pinch_threshold
 
-    def classify_static_gesture(self, fingers: FingerState) -> Optional[str]:
+    def classify_static_gesture(self, fingers: FingerState, hand: Optional[HandLandmarks] = None) -> Optional[str]:
         """
         Classify static hand poses into named gestures.
         Returns gesture name or None.
         """
-        # Fist - all closed
-        if fingers.is_fist():
-            return "fist"
+        if hand is not None:
+            index_gap = hand.distance(4, 8)
+            middle_gap = hand.distance(4, 12)
+            if index_gap < self.pinch_threshold:
+                # Only one pinch can win. Ignore the transition between them.
+                if (fingers.middle and fingers.ring and fingers.pinky
+                        and middle_gap > self.scroll_pinch_threshold):
+                    return "pinch_grab"
+                if (not fingers.ring and not fingers.pinky and
+                        middle_gap < self.pinch_threshold and
+                        hand.get_point(4)[1] < hand.get_point(9)[1] - self.extension_threshold):
+                    return "pinch_three"
+                if fingers.count_extended() or middle_gap < self.pinch_threshold:
+                    return None
 
-        # Open palm - all extended
-        if fingers.is_open_palm():
-            return "open_palm"
+            if not (fingers.index or fingers.middle or fingers.ring or fingers.pinky):
+                tip_y = hand.get_point(4)[1]
+                dy = tip_y - hand.get_point(3)[1]
+                knuckles = [hand.get_point(i)[1] for i in (5, 9, 13, 17)]
+                if dy < -self.flexion_threshold and tip_y < min(knuckles) - self.extension_threshold:
+                    return "thumbs_up"
+                if dy > self.flexion_threshold and tip_y > max(knuckles) + self.extension_threshold:
+                    return "thumbs_down"
+                # A sideways thumb isn't evidence for either volume direction.
+                return "fist" if not fingers.thumb else None
 
-        # Index only (pointing)
-        if fingers.matches([False, True, False, False, False]):
-            return "pointing"
+        return self.FINGER_POSES.get(tuple(fingers.as_list()))
 
-        # Thumb up
-        if fingers.matches([True, False, False, False, False]):
-            return "thumbs_up"
-
-        # Thumb down - thumb extended pointing down, others closed
-        if fingers.matches([True, False, False, False, False]):
-            # Check thumb orientation: tip below IP means pointing down
-            thumb_tip = hand.get_point(self.THUMB_TIP)
-            thumb_ip = hand.get_point(self.THUMB_IP)
-            if thumb_tip[1] > thumb_ip[1] + self.flexion_threshold:
-                return "thumbs_down"
-
-        # Peace sign / Victory
-        if fingers.matches([False, True, True, False, False]):
-            return "peace"
-
-        # Three fingers (index, middle, ring)
-        if fingers.matches([False, True, True, True, False]):
-            return "three_fingers"
-
-        # Four fingers (no thumb)
-        if fingers.matches([False, True, True, True, True]):
-            return "four_fingers"
-
-        # Call sign (thumb + pinky)
-        if fingers.matches([True, False, False, False, True]):
-            return "call_sign"
-
-        # OK sign / Screenshot (thumb + index + middle tips touching)
-        # Check if thumb tip is close to both index and middle tips
-        thumb_tip = hand.get_point(self.THUMB_TIP)
-        index_tip = hand.get_point(self.INDEX_TIP)
-        middle_tip = hand.get_point(self.MIDDLE_TIP)
-        thumb_index_dist = math.hypot(index_tip[0] - thumb_tip[0], index_tip[1] - thumb_tip[1])
-        thumb_middle_dist = math.hypot(middle_tip[0] - thumb_tip[0], middle_tip[1] - thumb_tip[1])
-        if thumb_index_dist < self.pinch_threshold * 1.5 and thumb_middle_dist < self.pinch_threshold * 1.5:
-            if fingers.matches([True, True, True, False, False]):
-                return "pinch_three"
-
-        # Rock on (index + pinky)
-        if fingers.matches([False, True, False, False, True]):
-            return "rock_on"
-
-        # OK sign (thumb + index circle, others extended)
-        # Hard to detect with just landmarks, skip for now
-
-        # Gun (thumb + index extended, others closed)
-        if fingers.matches([True, True, False, False, False]):
-            return "finger_gun"
-
-        return None
-
-    def smooth_finger_state(self, current: FingerState) -> FingerState:
-        """Apply temporal smoothing to finger state."""
-        self.history.append(current)
-        if len(self.history) > self.max_history:
-            self.history.pop(0)
-
-        # Majority vote over history
-        if len(self.history) < 2:
-            return current
-
-        smoothed = FingerState(
-            thumb=sum(f.thumb for f in self.history) > len(self.history) / 2,
-            index=sum(f.index for f in self.history) > len(self.history) / 2,
-            middle=sum(f.middle for f in self.history) > len(self.history) / 2,
-            ring=sum(f.ring for f in self.history) > len(self.history) / 2,
-            pinky=sum(f.pinky for f in self.history) > len(self.history) / 2,
-        )
-        return smoothed
+    FINGER_POSES: Dict[Tuple[bool, ...], str] = {
+        (False, False, False, False, False): "fist",
+        (True, True, True, True, True): "open_palm",
+        (False, True, False, False, False): "pointing",
+        (False, True, True, False, False): "peace",
+        (False, True, True, True, False): "three_fingers",
+        (False, True, True, True, True): "four_fingers",
+        (True, False, False, False, True): "call_sign",
+        (False, True, False, False, True): "rock_on",
+        (True, True, False, False, False): "finger_gun",
+    }
 
     def get_hand_center(self, hand: HandLandmarks) -> Tuple[float, float]:
         """Get palm center for cursor positioning."""
@@ -325,18 +269,14 @@ class GestureEngine:
     cooldowns, and action triggering.
     """
 
-    def __init__(self, config_manager):
+    def __init__(self, config_manager: ConfigManager):
         self.config = config_manager
         self.recognizer = GestureRecognizer()
         self.last_triggered: Dict[str, float] = {}
-        self.hold_states: Dict[str, bool] = {}
+        self.detected: set[str] = set()
+        self.active_mappings: Dict[str, str] = {}
         self.toggle_states: Dict[str, bool] = {}
-
-    def update_recognizer_sensitivity(self, gesture_name: str):
-        """Update recognizer sensitivity for a specific gesture."""
-        gesture = self.config.get_gesture(gesture_name)
-        if gesture:
-            self.recognizer.set_sensitivity(gesture.sensitivity)
+        self._candidates: Dict[str, Tuple[Optional[str], int]] = {}
 
     def check_cooldown(self, gesture_name: str) -> bool:
         """Check if gesture is off cooldown."""
@@ -344,8 +284,8 @@ class GestureEngine:
         if not gesture:
             return True
 
-        last = self.last_triggered.get(gesture_name, 0)
-        elapsed = time.time() - last
+        last = self.last_triggered.get(gesture_name, -math.inf)
+        elapsed = time.monotonic() - last
         return elapsed >= gesture.cooldown
 
     def trigger_gesture(self, gesture_name: str) -> bool:
@@ -353,143 +293,106 @@ class GestureEngine:
         if not self.check_cooldown(gesture_name):
             return False
 
-        self.last_triggered[gesture_name] = time.time()
+        self.last_triggered[gesture_name] = time.monotonic()
         return True
 
-    def process_hold_gesture(self, gesture_name: str, detected: bool) -> bool:
-        """Process hold-type gesture (continuous while detected)."""
-        gesture = self.config.get_gesture(gesture_name)
-        if not gesture or gesture.gesture_type != "hold":
-            return False
-
-        was_holding = self.hold_states.get(gesture_name, False)
-
-        if detected and not was_holding:
-            self.hold_states[gesture_name] = True
-            return self.trigger_gesture(gesture_name)
-        elif not detected and was_holding:
-            self.hold_states[gesture_name] = False
-
-        return False
-
-    def process_toggle_gesture(self, gesture_name: str, detected: bool) -> Optional[bool]:
-        """Process toggle-type gesture (toggle on/off)."""
-        gesture = self.config.get_gesture(gesture_name)
-        if not gesture or gesture.gesture_type != "toggle":
-            return None
-
-        was_active = self.toggle_states.get(gesture_name, False)
-
-        if detected and not was_active:
-            self.toggle_states[gesture_name] = True
-            if self.trigger_gesture(gesture_name):
-                return True  # Toggled ON
-        elif not detected and was_active:
-            self.toggle_states[gesture_name] = False
-            return False  # Toggled OFF
-
-        return None  # No change
-
-    def process_static_gesture(self, gesture_name: str, detected: bool) -> bool:
-        """Process static gesture (one-time trigger)."""
-        gesture = self.config.get_gesture(gesture_name)
-        if not gesture or gesture.gesture_type != "static":
-            return False
-
-        if detected:
-            return self.trigger_gesture(gesture_name)
-        return False
-
     def detect_gestures(self, hand: HandLandmarks) -> Dict[str, Any]:
-        """
-        Detect all configured gestures from hand landmarks.
-        Returns dict with detection results.
-        """
-        fingers = self.recognizer.get_finger_state(hand)
-        fingers = self.recognizer.smooth_finger_state(fingers)
+        return self.detect_frame([hand])
 
-        static_gesture = self.recognizer.classify_static_gesture(fingers)
+    def detect_frame(self, hands: List[HandLandmarks]) -> Dict[str, Any]:
+        """Combine poses before updating actions so one hand cannot release the other."""
+        cfg = self.config.config
+        results: Dict[str, Any] = {"triggered": [], "static_gesture": None}
+        poses = set()
+        candidates = {}
+        primary = None
+        for index, hand in enumerate(hands):
+            if len(hand.landmarks) != 21 or max(hand.distance(5, 17), hand.distance(0, 9)) < 0.04:
+                continue
+            fingers = self.recognizer.get_finger_state(hand)
+            pose = self.recognizer.classify_static_gesture(fingers, hand)
+            identity = hand.handedness if cfg.tracking.max_hands > 1 else str(index)
+            previous, count = self._candidates.get(identity, (None, 0))
+            count = count + 1 if previous == pose else 1
+            candidates[identity] = (pose, count)
+            if pose:
+                poses.add(pose)
+            if index == 0:
+                primary = pose
+                threshold = cfg.mouse.click_threshold * self.recognizer.pinch_threshold / 0.05
+                left = hand.distance(4, 12) < threshold
+                right = hand.distance(4, 16) < threshold
+                results.update(
+                    fingers=fingers, static_gesture=pose,
+                    pinch_grab=pose == "pinch_grab",
+                    left_click=left and not right and hand.distance(4, 8) > threshold,
+                    right_click=right and not left and hand.distance(4, 8) > threshold,
+                )
+        self._candidates = candidates
 
-        results = {
-            'fingers': fingers,
-            'static_gesture': static_gesture,
-            'pinch_grab': self.recognizer.is_pinch_grab(hand),
-            'left_click': self.recognizer.is_left_click(hand),
-            'right_click': self.recognizer.is_right_click(hand),
-            'scroll_pinch': self.recognizer.is_scroll_pinch(hand),
-            'hand_center': self.recognizer.get_hand_center(hand),
-            'palm_normal': self.recognizer.get_palm_normal(hand),
-            'triggered': []
-        }
+        # Check mouse mode first so cursor movement never sends keyboard shortcuts.
+        detected = set()
+        gestures = cfg.gestures
+        names = sorted(gestures, key=lambda key: key != "mouse_mode")
+        mouse = gestures.get("mouse_mode")
+        mouse_mode = bool(mouse and not mouse.key_mapping and mouse.enabled
+                          and cfg.mouse.enabled and self.toggle_states.get("mouse_mode"))
+        for name in names:
+            gesture = gestures[name]
+            allowed = gesture.enabled
+            if name == "mouse_mode" and not gesture.key_mapping:
+                allowed = allowed and cfg.mouse.enabled
+            elif name not in ("scroll_mode", "mouse_mode") and mouse_mode:
+                allowed = False
 
-        # Check each configured gesture
-        for name, gesture_config in self.config.config.gestures.items():
-            if not gesture_config.enabled:
+            if not allowed:
+                self.toggle_states.pop(name, None)
+                self.active_mappings.pop(name, None)
                 continue
 
-            triggered = False
+            present = gesture.pose in poses
+            if gesture.gesture_type != "toggle":
+                self.toggle_states.pop(name, None)
+                if not present or gesture.gesture_type != "hold":
+                    self.active_mappings.pop(name, None)
+            if not present:
+                continue
 
-            if gesture_config.gesture_type == "static":
-                # Match static gesture name
-                if static_gesture == self._gesture_name_to_static(name):
-                    triggered = self.process_static_gesture(name, True)
+            # Confirm complete poses instead of voting on individual fingers.
+            # Mixed finger votes can invent a third pose during a transition.
+            required = 2 + round((1 - gesture.sensitivity) * 3)
+            if not any(pose == gesture.pose and count >= required
+                       for pose, count in candidates.values()):
+                continue
+            detected.add(name)
+            if name in self.detected or not self.trigger_gesture(name):
+                continue
 
-            elif gesture_config.gesture_type == "hold":
-                # For hold gestures, we check specific conditions
-                hold_detected = self._check_hold_condition(name, hand, fingers, static_gesture)
-                triggered = self.process_hold_gesture(name, hold_detected)
+            if gesture.gesture_type == "toggle":
+                self.toggle_states[name] = not self.toggle_states.get(name, False)
+                if name == "mouse_mode" and not gesture.key_mapping:
+                    mouse_mode = self.toggle_states[name]
+            if gesture.gesture_type == "hold" or self.toggle_states.get(name):
+                self.active_mappings[name] = gesture.key_mapping
+            else:
+                self.active_mappings.pop(name, None)
 
-            elif gesture_config.gesture_type == "toggle":
-                toggle_detected = self._check_toggle_condition(name, hand, fingers, static_gesture)
-                toggle_result = self.process_toggle_gesture(name, toggle_detected)
-                if toggle_result is not None:
-                    triggered = True
-                    results['toggle_state'] = toggle_result
+            results["triggered"].append({
+                "name": name, "key_mapping": gesture.key_mapping,
+                "description": gesture.description,
+            })
 
-            if triggered:
-                results['triggered'].append({
-                    'name': name,
-                    'key_mapping': gesture_config.key_mapping,
-                    'description': gesture_config.description
-                })
-
+        self.detected = detected
+        results["toggle_state"] = mouse_mode
+        scroll = gestures.get("scroll_mode")
+        results["scroll_pinch"] = bool(scroll and not scroll.key_mapping and scroll.pose == primary
+                                       and "scroll_mode" in detected)
         return results
-
-    def _gesture_name_to_static(self, name: str) -> Optional[str]:
-        """Map gesture config name to static gesture classification."""
-        mapping = {
-            "play_pause": "open_palm",
-            "alt_tab": "pointing",
-            "volume_up": "thumbs_up",
-            "volume_down": "thumbs_down",
-            "mute": "fist",
-            "next_track": "peace",
-            "prev_track": "three_fingers",
-            "screenshot": "pinch_three",
-            "mouse_mode": "call_sign",
-            "scroll_mode": "pinch_grab",
-        }
-        return mapping.get(name)
-
-    def _check_hold_condition(self, name: str, hand: HandLandmarks,
-                              fingers: FingerState, static_gesture: Optional[str]) -> bool:
-        """Check if hold condition is met for a gesture."""
-        if name == "alt_tab":
-            return static_gesture == "pointing"
-        elif name == "scroll_mode":
-            return self.recognizer.is_scroll_pinch(hand)
-        return False
-
-    def _check_toggle_condition(self, name: str, hand: HandLandmarks,
-                                fingers: FingerState, static_gesture: Optional[str]) -> bool:
-        """Check if toggle condition is met for a gesture."""
-        if name == "mouse_mode":
-            return static_gesture == "call_sign"
-        return False
 
     def reset(self):
         """Reset all gesture states."""
         self.last_triggered.clear()
-        self.hold_states.clear()
+        self.detected.clear()
+        self.active_mappings.clear()
         self.toggle_states.clear()
-        self.recognizer.history.clear()
+        self._candidates.clear()

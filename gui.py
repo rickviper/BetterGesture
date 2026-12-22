@@ -3,40 +3,34 @@ Main GUI application for BetterGesture.
 Provides user-friendly interface for gesture customization and monitoring.
 """
 import sys
-import os
-import threading
+from collections import deque
+from copy import deepcopy
+from dataclasses import replace
 import time
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 from pathlib import Path
 
 import cv2
-import numpy as np
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTabWidget, QLabel, QPushButton, QComboBox, QCheckBox,
     QSpinBox, QDoubleSpinBox, QLineEdit, QTextEdit, QGroupBox,
-    QFormLayout, QGridLayout, QScrollArea, QFrame, QSplitter,
-    QMessageBox, QSystemTrayIcon, QMenu, QStyle, QDialog,
-    QDialogButtonBox, QListWidget, QListWidgetItem, QSlider,
-    QProgressBar, QStatusBar, QToolBar, QFileDialog, QColorDialog,
-    QFontDialog, QInputDialog, QTableWidget, QTableWidgetItem,
-    QHeaderView, QAbstractItemView
+    QFormLayout, QGridLayout, QSplitter, QMessageBox, QDialog, QDialogButtonBox,
+    QListWidget, QListWidgetItem, QStatusBar, QAbstractItemView, QStyle,
+    QStyledItemDelegate, QSizePolicy
 )
-from PyQt6.QtCore import (
-    Qt, QTimer, QThread, pyqtSignal, QObject, QSize, QRect,
-    QSettings, QPoint, QEvent
-)
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSettings, QEvent, QSize, QRect, QThreadPool
 from PyQt6.QtGui import (
-    QIcon, QPixmap, QImage, QFont, QColor, QPalette, QAction,
-    QCloseEvent, QKeySequence, QShortcut
+    QIcon, QImage, QColor, QPalette, QPainter, QAction, QCloseEvent, QKeySequence
 )
 
-from config import get_config, ConfigManager, GestureConfig, AppConfig
-from gestures import GestureRecognizer, GestureEngine, HandLandmarks
-from gesture_service import GestureService, get_service, stop_service, ServiceStats
-from keymap import KeyMapper, get_key_mapper, MouseController
+from config import get_config, ConfigManager, GestureConfig, POSES
+from gesture_service import GestureService, ServiceStats
+from keymap import KeyMapper, get_key_mapper
 from system_tray import SystemTray
+
+import theme
 
 
 # Set up logging
@@ -47,39 +41,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-class FrameWorker(QObject):
-    """Worker for processing camera frames in background."""
-    frame_ready = pyqtSignal(np.ndarray)
-    error_occurred = pyqtSignal(str)
-
-    def __init__(self, service: GestureService):
-        super().__init__()
-        self.service = service
-        self.running = False
-
-    def start(self):
-        self.running = True
-        self.service.set_frame_callback(self._on_frame)
-
-    def stop(self):
-        self.running = False
-        self.service.set_frame_callback(None)
-
-    def _on_frame(self, frame: np.ndarray):
-        if self.running:
-            self.frame_ready.emit(frame)
-
-
 class SettingsDialog(QDialog):
     """Advanced settings dialog."""
+
+    camera_tested = pyqtSignal(bool, str)
 
     def __init__(self, config_manager: ConfigManager, parent=None):
         super().__init__(parent)
         self.config_manager = config_manager
-        self.config = config_manager.config
-        self.setWindowTitle("Advanced Settings")
+        self.config = deepcopy(config_manager.config)
+        self.applied = False
+        self.setWindowTitle("Settings")
         self.setModal(True)
-        self.resize(500, 600)
+        self.resize(560, 465)
         self._setup_ui()
         self._load_settings()
 
@@ -119,6 +93,7 @@ class SettingsDialog(QDialog):
         # Test Camera button
         self.test_camera_btn = QPushButton("Test Camera")
         self.test_camera_btn.clicked.connect(self._test_camera)
+        self.camera_tested.connect(self._camera_test_done)
         camera_layout.addRow("", self.test_camera_btn)
 
         tabs.addTab(camera_tab, "Camera")
@@ -143,9 +118,7 @@ class SettingsDialog(QDialog):
         self.tracking_conf.setDecimals(2)
         tracking_layout.addRow("Tracking Confidence:", self.tracking_conf)
 
-        self.model_complexity = QComboBox()
-        self.model_complexity.addItems(["Light (0)", "Full (1)", "Heavy (2)"])
-        tracking_layout.addRow("Model Complexity:", self.model_complexity)
+        tracking_layout.addRow("Model", theme.label("MediaPipe Hand Landmarker"))
 
         tabs.addTab(tracking_tab, "Tracking")
 
@@ -258,7 +231,6 @@ class SettingsDialog(QDialog):
         self.max_hands.setValue(track.max_hands)
         self.detection_conf.setValue(track.min_detection_confidence)
         self.tracking_conf.setValue(track.min_tracking_confidence)
-        self.model_complexity.setCurrentIndex(track.model_complexity)
 
         mouse = self.config.mouse
         self.mouse_enabled.setChecked(mouse.enabled)
@@ -275,6 +247,9 @@ class SettingsDialog(QDialog):
         self.show_fps.setChecked(ui.show_fps)
         self.preview_scale.setValue(ui.preview_scale)
 
+        self.run_background.setChecked(self.config.run_in_background)
+        self.minimize_tray.setChecked(self.config.minimize_to_tray)
+        self.start_minimized.setChecked(self.config.start_minimized)
         self.performance_mode.setChecked(self.config.performance_mode)
         self.log_level.setCurrentText(self.config.log_level)
 
@@ -289,7 +264,6 @@ class SettingsDialog(QDialog):
         self.config.tracking.max_hands = self.max_hands.value()
         self.config.tracking.min_detection_confidence = self.detection_conf.value()
         self.config.tracking.min_tracking_confidence = self.tracking_conf.value()
-        self.config.tracking.model_complexity = self.model_complexity.currentIndex()
 
         self.config.mouse.enabled = self.mouse_enabled.isChecked()
         self.config.mouse.smoothing_factor = self.smoothing.value()
@@ -311,15 +285,19 @@ class SettingsDialog(QDialog):
         self.config.log_level = self.log_level.currentText()
 
     def _on_accept(self):
-        self._collect_settings()
-        if self.config_manager.save():
+        if self._on_apply():
             self.accept()
-        else:
-            QMessageBox.warning(self, "Error", "Failed to save settings")
 
     def _on_apply(self):
         self._collect_settings()
-        self.config_manager.save()
+        previous = self.config_manager.config
+        self.config_manager.config = deepcopy(self.config)
+        if self.config_manager.save():
+            self.applied = True
+            return True
+        self.config_manager.config = previous
+        QMessageBox.warning(self, "Error", "Failed to save settings")
+        return False
 
     def _on_restore_defaults(self):
         reply = QMessageBox.question(
@@ -328,60 +306,46 @@ class SettingsDialog(QDialog):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.config_manager.config = self.config_manager._create_default()
+            self.config = self.config_manager._create_default()
             self._load_settings()
 
     def _test_camera(self):
         """Test the selected camera configuration."""
-        import cv2
-        backend_map = {
-            'CAP_DSHOW': cv2.CAP_DSHOW,
-            'CAP_MSMF': cv2.CAP_MSMF,
-            'CAP_V4L2': cv2.CAP_V4L2,
-            'CAP_ANY': cv2.CAP_ANY,
-        }
-        backend = backend_map.get(self.camera_backend.currentText(), cv2.CAP_DSHOW)
-        idx = self.camera_index.value()
+        backend = self.camera_backend.currentText()
+        index = self.camera_index.value()
         width = self.camera_width.value()
         height = self.camera_height.value()
-
         self.test_camera_btn.setEnabled(False)
         self.test_camera_btn.setText("Testing...")
-        QApplication.processEvents()
 
-        cap = cv2.VideoCapture(idx, backend)
-        if not cap.isOpened():
-            self.test_camera_btn.setEnabled(True)
-            self.test_camera_btn.setText("Test Camera")
-            QMessageBox.warning(self, "Camera Test Failed", 
-                f"Could not open camera {idx} with {self.camera_backend.currentText()}.\n\n"
-                "Please check:\n"
-                "• Camera is connected and not in use by another app\n"
-                "• Try a different camera index (0, 1, 2...)\n"
-                "• Try a different backend (CAP_DSHOW, CAP_MSMF)")
-            return
+        def probe():
+            cap = None
+            try:
+                cap = cv2.VideoCapture(index, getattr(cv2, backend))
+                if not cap.isOpened():
+                    raise RuntimeError(f"Cannot open camera {index}. Check if it is in use.")
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    raise RuntimeError("No frame received. Try another resolution or backend.")
+                self.camera_tested.emit(True, f"Camera {index} / {frame.shape[1]} x {frame.shape[0]} / {backend}")
+            except Exception as error:
+                self.camera_tested.emit(False, str(error))
+            finally:
+                if cap is not None:
+                    cap.release()
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        QThreadPool.globalInstance().start(probe)
 
-        ret, frame = cap.read()
-        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        cap.release()
-
+    def _camera_test_done(self, success, message):
         self.test_camera_btn.setEnabled(True)
-        self.test_camera_btn.setText("Test Camera")
-
-        if ret and frame is not None:
-            QMessageBox.information(self, "Camera Test Successful",
-                f"Camera {idx} is working!\n\n"
-                f"Requested: {width}x{height}\n"
-                f"Actual: {actual_w}x{actual_h}\n"
-                f"Backend: {self.camera_backend.currentText()}")
-        else:
-            QMessageBox.warning(self, "Camera Test Failed",
-                f"Camera opened but could not capture frame.\n\n"
-                f"Try a different resolution or backend.")
+        self.test_camera_btn.setText("Test camera")
+        if self.isVisible():
+            if success:
+                QMessageBox.information(self, "Camera ready", message)
+            else:
+                QMessageBox.warning(self, "Camera unavailable", message)
 
 
 class GestureEditorDialog(QDialog):
@@ -391,13 +355,15 @@ class GestureEditorDialog(QDialog):
                  config_manager: ConfigManager, parent=None):
         super().__init__(parent)
         self.gesture_name = gesture_name
-        self.gesture_config = gesture_config
+        self.gesture_config = replace(gesture_config)
         self.config_manager = config_manager
         self.setWindowTitle(f"Edit Gesture: {gesture_config.name}")
         self.setModal(True)
-        self.resize(450, 400)
+        self.resize(570, 610)
         self._setup_ui()
+        self.key_edit.textChanged.connect(self._update_behavior)
         self._load_config()
+        self._update_behavior()
 
     def _setup_ui(self):
         layout = QVBoxLayout(self)
@@ -408,6 +374,16 @@ class GestureEditorDialog(QDialog):
 
         self.name_label = QLabel()
         info_layout.addRow("Name:", self.name_label)
+
+        self.pose_combo = QComboBox()
+        self.pose_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.pose_combo.setMinimumContentsLength(28)
+        for pose, label in POSES.items():
+            owner = self.config_manager.pose_owner(pose, self.gesture_name)
+            if owner:
+                label += f" (swap with {self.config_manager.get_gesture(owner).name})"
+            self.pose_combo.addItem(label, pose)
+        info_layout.addRow("Hand pose:", self.pose_combo)
 
         self.desc_edit = QTextEdit()
         self.desc_edit.setMaximumHeight(60)
@@ -423,8 +399,8 @@ class GestureEditorDialog(QDialog):
         self.key_edit.setPlaceholderText("e.g., ctrl+shift+t, space, alt+tab")
         map_layout.addRow("Key Combination:", self.key_edit)
 
-        self.key_hint = QLabel("Press keys to capture...")
-        self.key_hint.setStyleSheet("color: gray; font-size: 11px;")
+        self.key_hint = theme.label("Type a shortcut or use Capture Keys")
+        self.key_hint.setStyleSheet("color: #a6ada7; font-size: 11px;")
         map_layout.addRow("", self.key_hint)
 
         # Key capture button
@@ -447,6 +423,7 @@ class GestureEditorDialog(QDialog):
 
         self.type_combo = QComboBox()
         self.type_combo.addItems(["Static (One-shot)", "Hold (Continuous)", "Toggle (On/Off)"])
+        self.type_combo.currentIndexChanged.connect(self._update_behavior)
         behavior_layout.addRow("Type:", self.type_combo)
 
         self.cooldown_spin = QDoubleSpinBox()
@@ -457,6 +434,7 @@ class GestureEditorDialog(QDialog):
         behavior_layout.addRow("Cooldown:", self.cooldown_spin)
 
         self.sensitivity_spin = QDoubleSpinBox()
+        self.sensitivity_spin.setToolTip("Higher sensitivity requires fewer consecutive frames.")
         self.sensitivity_spin.setRange(0.1, 1.0)
         self.sensitivity_spin.setSingleStep(0.05)
         self.sensitivity_spin.setDecimals(2)
@@ -479,9 +457,19 @@ class GestureEditorDialog(QDialog):
         self._capturing = False
         self._captured_keys = []
 
+    def _update_behavior(self):
+        # The built-in pointer actions have fixed semantics when no shortcut is set.
+        builtin = {"mouse_mode": 2, "scroll_mode": 1}.get(self.gesture_name)
+        if builtin is not None and not self.key_edit.text().strip():
+            self.type_combo.setCurrentIndex(builtin)
+            self.type_combo.setEnabled(False)
+        else:
+            self.type_combo.setEnabled(True)
+
     def _load_config(self):
         g = self.gesture_config
         self.name_label.setText(g.name)
+        self.pose_combo.setCurrentIndex(self.pose_combo.findData(g.pose))
         self.desc_edit.setPlainText(g.description)
         self.key_edit.setText(g.key_mapping)
         self.enabled_check.setChecked(g.enabled)
@@ -502,16 +490,17 @@ class GestureEditorDialog(QDialog):
         self._captured_keys = []
         self.capture_btn.setText("Stop Capture")
         self.key_hint.setText("Press key combination... (Esc to cancel)")
-        self.key_hint.setStyleSheet("color: blue; font-size: 11px;")
-        self.key_edit.setText("")
+        self.key_hint.setStyleSheet("color: #ff995c; font-size: 11px;")
+        self._previous_mapping = self.key_edit.text()
+        self.key_edit.clear()
 
         # Install event filter for key capture
-        self.installEventFilter(self)
+        QApplication.instance().installEventFilter(self)
 
     def _stop_capture(self):
         """Stop capturing keys."""
         self._capturing = False
-        self.removeEventFilter(self)
+        QApplication.instance().removeEventFilter(self)
         self.capture_btn.setText("Capture Keys")
 
         if self._captured_keys:
@@ -519,10 +508,16 @@ class GestureEditorDialog(QDialog):
             mapping = '+'.join(self._captured_keys)
             self.key_edit.setText(mapping)
             self.key_hint.setText(f"Captured: {KeyMapper.get_key_display_name(mapping)}")
-            self.key_hint.setStyleSheet("color: green; font-size: 11px;")
+            self.key_hint.setStyleSheet("color: #95dfb6; font-size: 11px;")
         else:
+            self.key_edit.setText(self._previous_mapping)
             self.key_hint.setText("Press keys to capture...")
-            self.key_hint.setStyleSheet("color: gray; font-size: 11px;")
+            self.key_hint.setStyleSheet("color: #a6ada7; font-size: 11px;")
+
+    def done(self, result):
+        if self._capturing:
+            self._stop_capture()
+        super().done(result)
 
     def eventFilter(self, obj, event):
         """Filter for key capture."""
@@ -555,8 +550,8 @@ class GestureEditorDialog(QDialog):
             if key_name:
                 keys.append(key_name)
 
-            self._captured_keys = keys
-            self.key_edit.setText('+'.join(keys))
+                self._captured_keys = keys
+                self._stop_capture()
             return True
 
         return super().eventFilter(obj, event)
@@ -589,9 +584,9 @@ class GestureEditorDialog(QDialog):
             Qt.Key.Key_F4: "f4", Qt.Key.Key_F5: "f5", Qt.Key.Key_F6: "f6",
             Qt.Key.Key_F7: "f7", Qt.Key.Key_F8: "f8", Qt.Key.Key_F9: "f9",
             Qt.Key.Key_F10: "f10", Qt.Key.Key_F11: "f11", Qt.Key.Key_F12: "f12",
-            Qt.Key.Key_MediaVolumeUp: "volumeup",
-            Qt.Key.Key_MediaVolumeDown: "volumedown",
-            Qt.Key.Key_MediaVolumeMute: "volumemute",
+            Qt.Key.Key_VolumeUp: "volumeup",
+            Qt.Key.Key_VolumeDown: "volumedown",
+            Qt.Key.Key_VolumeMute: "volumemute",
             Qt.Key.Key_MediaPlay: "playpause",
             Qt.Key.Key_MediaNext: "nexttrack",
             Qt.Key.Key_MediaPrevious: "prevtrack",
@@ -632,7 +627,28 @@ class GestureEditorDialog(QDialog):
             QMessageBox.warning(self, "Test", "Failed to execute mapping")
 
     def _on_accept(self):
-        # Update config
+        if self._capturing:
+            self._stop_capture()
+        valid, error = KeyMapper.validate_mapping(self.key_edit.text().strip())
+        if not valid:
+            QMessageBox.warning(self, "Invalid Mapping", error)
+            return
+        pose = self.pose_combo.currentData()
+        if not pose:
+            QMessageBox.warning(self, "Hand pose", "Choose a hand pose.")
+            return
+        owner = self.config_manager.pose_owner(pose, self.gesture_name)
+        if owner:
+            other = self.config_manager.get_gesture(owner)
+            reply = QMessageBox.question(
+                self, "Swap hand poses",
+                f"Swap hand poses with {other.name}? Both actions will keep their shortcuts.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self.gesture_config.pose = pose
         self.gesture_config.name = self.name_label.text()
         self.gesture_config.description = self.desc_edit.toPlainText()
         self.gesture_config.key_mapping = self.key_edit.text().strip()
@@ -645,7 +661,7 @@ class GestureEditorDialog(QDialog):
         self.gesture_config.sensitivity = self.sensitivity_spin.value()
 
         # Save
-        if self.config_manager.update_gesture(self.gesture_name, self.gesture_config):
+        if self.config_manager.update_gesture(self.gesture_name, self.gesture_config, swap=bool(owner)):
             self.accept()
         else:
             QMessageBox.warning(self, "Error", "Failed to save gesture configuration")
@@ -659,8 +675,47 @@ class GestureEditorDialog(QDialog):
         if reply == QMessageBox.StandardButton.Yes:
             default = self.config_manager.DEFAULT_GESTURES.get(self.gesture_name)
             if default:
-                self.gesture_config = default
+                self.gesture_config = replace(default)
                 self._load_config()
+
+
+class GestureDelegate(QStyledItemDelegate):
+    """Compact two-line rows, with right-aligned shortcut labels."""
+
+    def sizeHint(self, option, index):
+        return QSize(320, 49)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        r = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            painter.fillRect(r, QColor("#3c3026" if selected else "#292d2a"))
+        if selected:
+            painter.fillRect(r.left(), r.top(), 3, r.height(), QColor(theme.ORANGE))
+        painter.setPen(QColor(theme.LINE))
+        painter.drawLine(r.bottomLeft(), r.bottomRight())
+        name, pose, mapping, enabled = index.data(Qt.ItemDataRole.UserRole + 1)
+        accent = theme.ORANGE if selected else theme.MUTED
+        painter.setPen(QColor(accent))
+        painter.setFont(theme.font(12, mono=True))
+        painter.drawText(r.left() + 13, r.top() + 29, f"{index.row() + 1:02}")
+        shortcut = mapping if enabled else "OFF"
+        width = min(painter.fontMetrics().horizontalAdvance(shortcut) + 14, r.width() // 3)
+        box = QRect(r.right() - width - 12, r.top() + 12, width, 24)
+        painter.fillRect(box, QColor("#151716"))
+        painter.setPen(QColor(theme.MINT if enabled else theme.MUTED))
+        align = Qt.TextElideMode.ElideRight
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter,
+                         painter.fontMetrics().elidedText(shortcut, align, width - 6))
+        x = r.left() + 42
+        for text, y, size, bold in [(name, 20, 14, True), (pose, 37, 12, False)]:
+            painter.setFont(theme.font(size, bold))
+            painter.setPen(QColor(theme.TEXT if enabled and bold else theme.MUTED))
+            text = painter.fontMetrics().elidedText(text, align, box.left() - x - 6)
+            painter.drawText(x, r.top() + y, text)
+        painter.restore()
 
 
 class GestureListWidget(QListWidget):
@@ -672,9 +727,12 @@ class GestureListWidget(QListWidget):
     def __init__(self, config_manager: ConfigManager, parent=None):
         super().__init__(parent)
         self.config_manager = config_manager
-        self.setAlternatingRowColors(True)
+        self.setItemDelegate(GestureDelegate(self))
+        self.setMouseTracking(True)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setMinimumWidth(340)
         self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.itemDoubleClicked.connect(self._on_double_click)
+        self.itemActivated.connect(self._on_double_click)
         self._populate()
 
     def _populate(self):
@@ -687,23 +745,14 @@ class GestureListWidget(QListWidget):
 
     def _update_item(self, item: QListWidgetItem, gesture: GestureConfig):
         """Update item display."""
-        status = "✓" if gesture.enabled else "✗"
-        key_display = KeyMapper.get_key_display_name(gesture.key_mapping) if gesture.key_mapping else "None"
-        type_display = gesture.gesture_type.capitalize()
-
-        item.setText(f"{status}  {gesture.name}")
-        item.setToolTip(
-            f"{gesture.description}\n"
-            f"Keys: {key_display}\n"
-            f"Type: {type_display}\n"
-            f"Cooldown: {gesture.cooldown}s"
-        )
-
-        # Color code - use theme-aware colors
-        if gesture.enabled:
-            item.setForeground(Qt.GlobalColor.white)
-        else:
-            item.setForeground(Qt.GlobalColor.gray)
+        mapping = KeyMapper.get_key_display_name(gesture.key_mapping).replace(" + ", "+")
+        if not gesture.key_mapping:
+            mapping = gesture.gesture_type.upper()
+        pose = POSES.get(gesture.pose, gesture.pose)
+        item.setData(Qt.ItemDataRole.UserRole + 1, (gesture.name, pose, mapping, gesture.enabled))
+        status = "Enabled" if gesture.enabled else "Disabled"
+        item.setText(f"{gesture.name} - {pose} - {mapping} - {status}")
+        item.setToolTip(f"{pose}\\n{mapping} / {gesture.gesture_type} / {gesture.cooldown:g}s")
 
     def _on_double_click(self, item: QListWidgetItem):
         name = item.data(Qt.ItemDataRole.UserRole)
@@ -711,6 +760,9 @@ class GestureListWidget(QListWidget):
 
     def refresh(self):
         """Refresh the list."""
+        if self.count() != len(self.config_manager.config.gestures):
+            self._populate()
+            return
         for i in range(self.count()):
             item = self.item(i)
             name = item.data(Qt.ItemDataRole.UserRole)
@@ -727,96 +779,83 @@ class GestureListWidget(QListWidget):
             self.refresh()
 
 
-class PreviewWidget(QLabel):
-    """Widget for displaying camera preview."""
+class PreviewWidget(QWidget):
+    """Paint the most recent frame directly, with no scaled pixmap cache."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(320, 240)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setStyleSheet("""
-            QLabel {
-                background-color: #1a1a1a;
-                border: 2px solid #333;
-                border-radius: 8px;
-                color: #888;
-            }
-        """)
-        self.setText("Camera Preview\n(Start service to begin)")
-        self.setScaledContents(False)
-        self._current_pixmap = None
+        self.setMinimumSize(300, 220)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.mark = theme.palm(5)
+        self.frame = None
+        self.message = "Camera offline"
 
-    def update_frame(self, frame: np.ndarray):
-        """Update with new frame."""
-        if frame is None:
-            return
+    def clear(self, message="Camera offline"):
+        self.frame = None
+        self.message = message
+        self.update()
 
-        # Convert BGR to RGB
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        h, w, ch = rgb.shape
-        bytes_per_line = ch * w
+    def update_frame(self, frame):
+        self.frame = frame
+        self.update()
 
-        # Create QImage
-        qimg = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
-
-        # Scale to fit widget
-        pixmap = QPixmap.fromImage(qimg)
-        scaled = pixmap.scaled(
-            self.size(), Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation
-        )
-
-        self.setPixmap(scaled)
-        self._current_pixmap = scaled
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self._current_pixmap:
-            scaled = self._current_pixmap.scaled(
-                self.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
-            )
-            self.setPixmap(scaled)
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#101311"))
+        w, h = self.width(), self.height()
+        if self.frame is not None:
+            frame = self.frame
+            image = QImage(frame.data, frame.shape[1], frame.shape[0], frame.strides[0],
+                           QImage.Format.Format_BGR888)
+            size = image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+            target = QRect(0, 0, size.width(), size.height())
+            target.moveCenter(self.rect().center())
+            painter.drawImage(target, image)
+        else:
+            painter.setPen(QColor("#303630"))
+            for x in range(w // 2 % 20, w, 20):
+                for y in range(h // 2 % 20, h, 20):
+                    painter.drawPoint(x, y)
+            painter.drawPixmap((w - self.mark.width()) // 2, h // 2 - 74, self.mark)
+            painter.setFont(theme.font(19, True))
+            painter.setPen(QColor(theme.TEXT))
+            painter.drawText(QRect(0, h // 2 + 29, w, 30), Qt.AlignmentFlag.AlignCenter, self.message)
+            if self.message == "Camera offline":
+                painter.setPen(QColor(theme.MUTED))
+                painter.setFont(theme.font(13))
+                painter.drawText(QRect(0, h // 2 + 62, w, 22), Qt.AlignmentFlag.AlignCenter,
+                                 "Start the service to see your hand here")
+        painter.setPen(QColor("#68726b"))
+        for x, dx in [(14, 16), (w - 15, -16)]:
+            for y, dy in [(14, 16), (h - 15, -16)]:
+                painter.drawLine(x, y, x + dx, y)
+                painter.drawLine(x, y, x, y + dy)
+        painter.end()
 
 
 class StatsWidget(QWidget):
-    """Widget for displaying service statistics."""
-
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("readout")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QGridLayout(self)
-
-        # Stats labels
-        self.fps_label = QLabel("FPS: --")
-        self.frames_label = QLabel("Frames: 0")
-        self.gestures_label = QLabel("Gestures: 0")
-        self.errors_label = QLabel("Errors: 0")
-        self.uptime_label = QLabel("Uptime: 0:00")
-        self.mode_label = QLabel("Mode: Keyboard")
-
-        # Style
-        for label in [self.fps_label, self.frames_label, self.gestures_label,
-                      self.errors_label, self.uptime_label, self.mode_label]:
-            label.setStyleSheet("font-family: monospace; font-size: 12px;")
-
-        layout.addWidget(QLabel("FPS:"), 0, 0)
-        layout.addWidget(self.fps_label, 0, 1)
-        layout.addWidget(QLabel("Frames:"), 1, 0)
-        layout.addWidget(self.frames_label, 1, 1)
-        layout.addWidget(QLabel("Triggered:"), 2, 0)
-        layout.addWidget(self.gestures_label, 2, 1)
-        layout.addWidget(QLabel("Errors:"), 3, 0)
-        layout.addWidget(self.errors_label, 3, 1)
-        layout.addWidget(QLabel("Uptime:"), 4, 0)
-        layout.addWidget(self.uptime_label, 4, 1)
-        layout.addWidget(QLabel("Mode:"), 5, 0)
-        layout.addWidget(self.mode_label, 5, 1)
-
-        layout.setColumnStretch(1, 1)
+        layout.setContentsMargins(18, 12, 18, 14)
+        layout.setVerticalSpacing(4)
+        for i, (key, title) in enumerate([
+            ("fps", "FPS / AVG"), ("frames", "FRAMES"), ("gestures", "TRIGGERED"),
+            ("uptime", "UPTIME"), ("mode", "INPUT"), ("errors", "ERRORS"),
+        ]):
+            row, col = divmod(i, 3)
+            value = theme.label("", "metric")
+            setattr(self, key + "_label", value)
+            layout.addWidget(theme.label(title), row * 2, col)
+            layout.addWidget(value, row * 2 + 1, col)
+            layout.setColumnStretch(col, 1)
+        self.update_stats(ServiceStats(), False)
 
     def update_stats(self, stats: ServiceStats, mouse_mode: bool):
         """Update displayed statistics."""
-        self.fps_label.setText(f"{stats.last_fps:.1f} (avg {stats.avg_fps:.1f})")
+        self.fps_label.setText(f"{stats.last_fps:.0f} / {stats.avg_fps:.0f}")
         self.frames_label.setText(str(stats.frames_processed))
         self.gestures_label.setText(str(stats.gestures_triggered))
         self.errors_label.setText(str(stats.errors))
@@ -833,17 +872,27 @@ class StatsWidget(QWidget):
 class MainWindow(QMainWindow):
     """Main application window."""
 
-    def __init__(self):
+    startup_finished = pyqtSignal(bool)
+    shutdown_finished = pyqtSignal()
+    gesture_received = pyqtSignal(dict)
+    stats_received = pyqtSignal(object)
+    error_received = pyqtSignal(str)
+    tray_show = pyqtSignal()
+    tray_pause = pyqtSignal(bool)
+    tray_quit = pyqtSignal()
+    tray_settings = pyqtSignal()
+
+    def __init__(self, config_manager: Optional[ConfigManager] = None):
         super().__init__()
-        self.config_manager = get_config()
-        self.service: Optional[GestureService] = None
-        self.frame_worker: Optional[FrameWorker] = None
-        self.worker_thread: Optional[QThread] = None
+        self.config_manager = config_manager or get_config()
         self.tray: Optional[SystemTray] = None
         self._closing = False
 
         self.setWindowTitle("BetterGesture")
-        self.resize(1000, 700)
+        self._busy = False
+        self._frames = deque(maxlen=1)
+        self._restart = False
+        self.resize(1080, 740)
         self._setup_ui()
         self._setup_tray()
         self._setup_service()
@@ -853,106 +902,74 @@ class MainWindow(QMainWindow):
         self._restore_state()
 
     def _setup_ui(self):
-        # Central widget
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QHBoxLayout(central)
-
-        # Splitter for resizable panels
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        main_layout.addWidget(splitter)
-
-        # Left panel - Controls
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
-        left_panel.setMaximumWidth(400)
-
-        # Service controls
-        control_group = QGroupBox("Service Control")
-        control_layout = QVBoxLayout(control_group)
-
-        self.start_btn = QPushButton("Start Service")
-        self.start_btn.setMinimumHeight(40)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(22, 14, 22, 16)
+        layout.setSpacing(16)
+        header = QHBoxLayout()
+        header.setSpacing(9)
+        mark = QLabel()
+        mark.setPixmap(theme.palm(2))
+        header.addWidget(mark)
+        header.addWidget(theme.label("BetterGesture", "brand"))
+        header.addStretch()
+        self.status_label = theme.label("OFFLINE")
+        header.addWidget(self.status_label)
+        header.addSpacing(8)
+        self.start_btn = QPushButton("Start service")
+        self.start_btn.setObjectName("primary")
         self.start_btn.clicked.connect(self._toggle_service)
-        control_layout.addWidget(self.start_btn)
-
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setEnabled(False)
         self.pause_btn.clicked.connect(self._toggle_pause)
-        control_layout.addWidget(self.pause_btn)
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.clicked.connect(self._show_settings)
+        for button in (self.start_btn, self.pause_btn, self.settings_btn):
+            header.addWidget(button)
+        layout.addLayout(header)
 
-        # Status
-        self.status_label = QLabel("Status: Stopped")
-        self.status_label.setStyleSheet("font-weight: bold; padding: 5px; color: #e74c3c;")
-        control_layout.addWidget(self.status_label)
-
-        left_layout.addWidget(control_group)
-
-        # Gesture list
-        gesture_group = QGroupBox("Gestures (10 Predefined)")
-        gesture_layout = QVBoxLayout(gesture_group)
-
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(18)
+        layout.addWidget(splitter, 1)
+        left = QWidget()
+        gestures = QVBoxLayout(left)
+        gestures.setContentsMargins(0, 0, 0, 0)
+        gestures.setSpacing(10)
+        gestures.addWidget(theme.label("GESTURE MAPPINGS", "section"))
         self.gesture_list = GestureListWidget(self.config_manager)
         self.gesture_list.gesture_edited.connect(self._edit_gesture)
-        gesture_layout.addWidget(self.gesture_list)
-
-        # Gesture buttons
-        btn_layout = QHBoxLayout()
-        self.edit_btn = QPushButton("Edit")
+        self.gesture_list.setCurrentRow(0)
+        gestures.addWidget(self.gesture_list, 1)
+        actions = QHBoxLayout()
+        self.edit_btn = QPushButton("Edit gesture")
         self.edit_btn.clicked.connect(self._edit_selected_gesture)
-        btn_layout.addWidget(self.edit_btn)
-
         self.toggle_btn = QPushButton("Toggle")
         self.toggle_btn.clicked.connect(self._toggle_selected_gesture)
-        btn_layout.addWidget(self.toggle_btn)
-
-        self.reset_btn = QPushButton("Reset All")
+        self.reset_btn = QPushButton("Reset all")
         self.reset_btn.clicked.connect(self._reset_all_gestures)
-        btn_layout.addWidget(self.reset_btn)
+        for button in (self.edit_btn, self.toggle_btn, self.reset_btn):
+            actions.addWidget(button)
+        gestures.addLayout(actions)
+        splitter.addWidget(left)
 
-        gesture_layout.addLayout(btn_layout)
-        left_layout.addWidget(gesture_group)
-
-        # Settings button
-        self.settings_btn = QPushButton("Advanced Settings")
-        self.settings_btn.clicked.connect(self._show_settings)
-        left_layout.addWidget(self.settings_btn)
-
-        splitter.addWidget(left_panel)
-
-        # Right panel - Preview and Stats
-        right_panel = QWidget()
-        right_layout = QVBoxLayout(right_panel)
-
-        # Preview
-        preview_group = QGroupBox("Camera Preview")
-        preview_layout = QVBoxLayout(preview_group)
-
+        right = QWidget()
+        monitor = QVBoxLayout(right)
+        monitor.setContentsMargins(0, 0, 0, 0)
+        monitor.setSpacing(10)
+        monitor.addWidget(theme.label("CAMERA PREVIEW", "section"))
         self.preview = PreviewWidget()
-        preview_layout.addWidget(self.preview)
-
-        right_layout.addWidget(preview_group)
-
-        # Stats
-        stats_group = QGroupBox("Statistics")
-        stats_layout = QVBoxLayout(stats_group)
-
+        monitor.addWidget(self.preview, 1)
         self.stats_widget = StatsWidget()
-        stats_layout.addWidget(self.stats_widget)
-
-        right_layout.addWidget(stats_group)
-
-        splitter.addWidget(right_panel)
-
-        # Set splitter proportions
-        splitter.setSizes([350, 650])
-
-        # Status bar
+        monitor.addWidget(self.stats_widget)
+        splitter.addWidget(right)
+        splitter.setSizes([390, 610])
+        splitter.setStretchFactor(1, 1)
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("Ready")
-
-        # Menu bar
+        self.status_bar.addWidget(theme.label("  Double-click a gesture to edit its pose and shortcut"))
+        self.status_bar.addPermanentWidget(theme.label("BG / 2.0  ", "accent"))
         self._create_menu_bar()
 
     def _create_menu_bar(self):
@@ -967,7 +984,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         exit_action = QAction("E&xit", self)
         exit_action.setShortcut(QKeySequence.StandardKey.Quit)
-        exit_action.triggered.connect(self.close)
+        exit_action.triggered.connect(self._on_tray_quit)
         file_menu.addAction(exit_action)
 
         # View menu
@@ -1000,203 +1017,56 @@ class MainWindow(QMainWindow):
 
     def _setup_tray(self):
         """Setup system tray."""
+        self.tray_show.connect(self.showNormal)
+        self.tray_pause.connect(self._on_tray_toggle_pause)
+        self.tray_quit.connect(self._on_tray_quit)
+        self.tray_settings.connect(self._show_settings)
         self.tray = SystemTray(
             app_name="BetterGesture",
-            on_show=self.show,
-            on_hide=self.hide,
-            on_toggle_pause=self._on_tray_toggle_pause,
-            on_quit=self._on_tray_quit,
-            on_settings=self._show_settings
+            on_show=self.tray_show.emit,
+            on_toggle_pause=self.tray_pause.emit,
+            on_quit=self.tray_quit.emit,
+            on_settings=self.tray_settings.emit,
         )
-
-        # Try to start tray
         if not self.tray.start():
             self.tray = None
 
     def _setup_service(self):
-        """Setup gesture service."""
-        self.service = get_service(
+        """Queue every worker callback on the GUI thread."""
+        self.startup_finished.connect(self._started)
+        self.shutdown_finished.connect(self._stopped)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.timeout.connect(self._refresh_preview)
+        self.gesture_received.connect(self._on_gesture_triggered)
+        self.stats_received.connect(self._on_stats_update)
+        self.error_received.connect(self._on_service_error)
+        self.service = GestureService(
             config_manager=self.config_manager,
-            on_gesture=self._on_gesture_triggered,
-            on_stats=self._on_stats_update,
-            on_error=self._on_service_error
+            on_gesture=self.gesture_received.emit,
+            on_stats=self.stats_received.emit,
+            on_error=self.error_received.emit,
         )
+        self.service.set_frame_callback(self._frames.append)
 
-        # Setup frame worker
-        self.worker_thread = QThread()
-        self.frame_worker = FrameWorker(self.service)
-        self.frame_worker.moveToThread(self.worker_thread)
-        self.frame_worker.frame_ready.connect(self.preview.update_frame)
-        self.frame_worker.error_occurred.connect(self._on_frame_error)
-
-        self.worker_thread.started.connect(self.frame_worker.start)
-        self.worker_thread.finished.connect(self.frame_worker.stop)
+    def _refresh_preview(self):
+        if self._frames and self.isVisible() and not self.isMinimized():
+            self.preview.update_frame(self._frames.pop())
 
     def _apply_theme(self):
-        """Apply dark theme."""
-        self._apply_dark_theme()
-
-    def _apply_dark_theme(self):
-        """Apply dark theme with high contrast text."""
-        palette = QPalette()
-        palette.setColor(QPalette.ColorRole.Window, QColor(28, 28, 28))
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(235, 235, 235))
-        palette.setColor(QPalette.ColorRole.Base, QColor(20, 20, 20))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(38, 38, 38))
-        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(28, 28, 28))
-        palette.setColor(QPalette.ColorRole.ToolTipText, QColor(235, 235, 235))
-        palette.setColor(QPalette.ColorRole.Text, QColor(235, 235, 235))
-        palette.setColor(QPalette.ColorRole.Button, QColor(42, 42, 42))
-        palette.setColor(QPalette.ColorRole.ButtonText, QColor(235, 235, 235))
-        palette.setColor(QPalette.ColorRole.BrightText, QColor(255, 100, 100))
-        palette.setColor(QPalette.ColorRole.Link, QColor(90, 170, 255))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(55, 115, 195))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
-        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(130, 130, 130))
-        QApplication.instance().setPalette(palette)
-
-        self.setStyleSheet("""
-            /* Base text color for all widgets */
-            QWidget {
-                color: #ebebeb;
-            }
-            QLabel {
-                color: #ebebeb;
-            }
-            QGroupBox {
-                border: 1px solid #555;
-                border-radius: 6px;
-                margin-top: 10px;
-                padding-top: 10px;
-                font-weight: bold;
-                color: #ebebeb;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                left: 10px;
-                padding: 0 5px;
-                color: #ebebeb;
-            }
-            QPushButton {
-                background-color: #3a3a3a;
-                border: 1px solid #666;
-                border-radius: 4px;
-                padding: 8px 16px;
-                color: #ebebeb;
-            }
-            QPushButton:hover {
-                background-color: #484848;
-                border-color: #888;
-            }
-            QPushButton:pressed {
-                background-color: #2e2e2e;
-            }
-            QPushButton:disabled {
-                background-color: #282828;
-                color: #777;
-                border-color: #444;
-            }
-            QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-                background-color: #1c1c1c;
-                border: 1px solid #555;
-                border-radius: 4px;
-                padding: 4px;
-                color: #ebebeb;
-                selection-background-color: #3a70a0;
-            }
-            QLineEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-                border-color: #3a70a0;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 20px;
-            }
-            QComboBox::down-arrow {
-                image: none;
-                border-left: 5px solid transparent;
-                border-right: 5px solid transparent;
-                border-top: 5px solid #ebebeb;
-                margin-right: 5px;
-            }
-            QListWidget {
-                background-color: #161616;
-                border: 1px solid #444;
-                border-radius: 4px;
-                color: #ebebeb;
-            }
-            QListWidget::item {
-                padding: 4px;
-                border-bottom: 1px solid #2a2a2a;
-            }
-            QListWidget::item:selected {
-                background-color: #3a70a0;
-                color: white;
-            }
-            QListWidget::item:hover:!selected {
-                background-color: #2a2a2a;
-            }
-            QTabWidget::pane {
-                border: 1px solid #444;
-                background-color: #1c1c1c;
-            }
-            QTabBar::tab {
-                background: #282828;
-                border: 1px solid #444;
-                border-bottom: none;
-                padding: 8px 16px;
-                margin-right: 2px;
-                color: #ebebeb;
-            }
-            QTabBar::tab:selected {
-                background: #1c1c1c;
-                border-bottom: 1px solid #1c1c1c;
-            }
-            QTabBar::tab:hover:!selected {
-                background: #333;
-            }
-            QStatusBar {
-                background-color: #1c1c1c;
-                color: #bbb;
-                border-top: 1px solid #444;
-            }
-            QMenuBar {
-                background-color: #1c1c1c;
-                color: #ebebeb;
-            }
-            QMenuBar::item:selected {
-                background-color: #3a70a0;
-            }
-            QMenu {
-                background-color: #1c1c1c;
-                border: 1px solid #444;
-                color: #ebebeb;
-            }
-            QMenu::item:selected {
-                background-color: #3a70a0;
-            }
-            QScrollBar:vertical {
-                background: #1c1c1c;
-                width: 10px;
-                border: none;
-            }
-            QScrollBar::handle:vertical {
-                background: #555;
-                border-radius: 4px;
-                min-height: 30px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #777;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-            QToolTip {
-                background-color: #282828;
-                color: #ebebeb;
-                border: 1px solid #555;
-                padding: 4px;
-            }
-        """)
+        app = QApplication.instance()
+        app.setStyle("Fusion")
+        palette = app.palette()
+        for role, color in (
+            (QPalette.ColorRole.Button, theme.LINE),
+            (QPalette.ColorRole.ButtonText, theme.TEXT),
+            (QPalette.ColorRole.Text, theme.TEXT),
+            (QPalette.ColorRole.Base, theme.SURFACE),
+            (QPalette.ColorRole.Highlight, theme.ORANGE),
+            (QPalette.ColorRole.WindowText, theme.TEXT),
+        ):
+            palette.setColor(role, QColor(color))
+        app.setPalette(palette)
+        app.setStyleSheet(theme.STYLE)
 
     def _toggle_service(self):
         """Start or stop the gesture service."""
@@ -1205,72 +1075,90 @@ class MainWindow(QMainWindow):
         else:
             self._start_service()
 
-    def _start_service(self):
-        """Start the gesture service."""
-        # Theme-aware status colors
-        RUNNING_COLOR = "#2ecc71"
-        STOPPED_COLOR = "#e74c3c"
-        PAUSED_COLOR = "#f39c12"
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.start_btn.setEnabled(not busy)
+        self.settings_btn.setEnabled(not busy)
+        self.pause_btn.setEnabled(not busy and self.service.is_running())
 
-        if self.service.start():
-            self.worker_thread.start()
-            self.start_btn.setText("Stop Service")
-            self.pause_btn.setEnabled(True)
-            self.status_label.setText("Status: Running")
-            self.status_label.setStyleSheet(f"color: {RUNNING_COLOR}; font-weight: bold; padding: 5px;")
-            self.status_bar.showMessage("Service started")
-            logger.info("Gesture service started")
-        else:
-            QMessageBox.critical(self, "Error", "Failed to start gesture service")
-            self.status_bar.showMessage("Failed to start service")
+    def _start_service(self):
+        if self._busy or self._closing or self.service.is_running():
+            return
+        self._set_busy(True)
+        self.status_bar.clearMessage()
+        self.status_label.setText("STARTING")
+        self.preview.clear("Connecting to camera...")
+        QThreadPool.globalInstance().start(self._open_camera)
+
+    def _open_camera(self):
+        self.startup_finished.emit(self.service.start())
+
+    def _started(self, success):
+        self._set_busy(False)
+        if self._closing:
+            self.close()
+            return
+        if not success:
+            self.status_label.setText("OFFLINE")
+            self.preview.clear("Camera unavailable")
+            return
+        self.start_btn.setText("Stop service")
+        self.status_label.setText("LIVE")
+        self.status_label.setStyleSheet("color: #95dfb6")
+        self.preview.clear("Waiting for frames" if self.config_manager.config.ui.show_preview
+                           else "Preview disabled")
+        self.preview_timer.start(66 if self.config_manager.config.performance_mode else 33)
+        self.status_bar.showMessage("Service started", 2000)
 
     def _stop_service(self):
-        """Stop the gesture service."""
-        if self.service and self.service.is_running():
-            self.frame_worker.stop()
-            self.service.stop()
-            # Worker thread will be stopped by service.stop() via _cleanup
-            if self.worker_thread and self.worker_thread.isRunning():
-                self.worker_thread.quit()
-                self.worker_thread.wait(2000)
+        if self._busy:
+            return
+        self._set_busy(True)
+        self.preview_timer.stop()
+        self.status_label.setText("STOPPING")
+        QThreadPool.globalInstance().start(self._close_camera)
 
-        self.start_btn.setText("Start Service")
-        self.pause_btn.setEnabled(False)
+    def _close_camera(self):
+        self.service.stop()
+        self.shutdown_finished.emit()
+
+    def _stopped(self):
+        if self.service.is_running():
+            QTimer.singleShot(100, self._stopped)
+            return
+        self._set_busy(False)
+        if self.tray:
+            self.tray.set_paused(False)
+        self._frames.clear()
+        self.preview.clear()
+        self.start_btn.setText("Start service")
         self.pause_btn.setText("Pause")
-        self.status_label.setText("Status: Stopped")
-        self.status_label.setStyleSheet(f"color: {STOPPED_COLOR}; font-weight: bold; padding: 5px;")
-        self.status_bar.showMessage("Service stopped")
-        logger.info("Gesture service stopped")
+        self.status_label.setText("OFFLINE")
+        self.status_label.setStyleSheet("")
+        self.status_bar.showMessage("Service stopped", 2000)
+        if self._closing:
+            self.close()
+        elif self._restart:
+            self._restart = False
+            self._start_service()
 
     def _toggle_pause(self):
-        """Pause or resume the service."""
-        if self.service.is_paused():
-            self.service.resume()
-            self.pause_btn.setText("Pause")
-            self.status_label.setText("Status: Running")
-            self.status_label.setStyleSheet(f"color: {RUNNING_COLOR}; font-weight: bold; padding: 5px;")
-            if self.tray:
-                self.tray.set_paused(False)
-        else:
-            self.service.pause()
-            self.pause_btn.setText("Resume")
-            self.status_label.setText("Status: Paused")
-            self.status_label.setStyleSheet(f"color: {PAUSED_COLOR}; font-weight: bold; padding: 5px;")
-            if self.tray:
-                self.tray.set_paused(True)
+        self._on_tray_toggle_pause(not self.service.is_paused())
 
     def _on_tray_toggle_pause(self, paused: bool):
-        """Handle pause toggle from tray."""
+        if self._busy or not self.service.is_running():
+            if self.tray:
+                self.tray.set_paused(False)
+            return
         if paused:
             self.service.pause()
-            self.pause_btn.setText("Resume")
-            self.status_label.setText("Status: Paused")
-            self.status_label.setStyleSheet(f"color: {PAUSED_COLOR}; font-weight: bold; padding: 5px;")
         else:
             self.service.resume()
-            self.pause_btn.setText("Pause")
-            self.status_label.setText("Status: Running")
-            self.status_label.setStyleSheet(f"color: {RUNNING_COLOR}; font-weight: bold; padding: 5px;")
+        self.pause_btn.setText("Resume" if paused else "Pause")
+        self.status_label.setText("PAUSED" if paused else "LIVE")
+        self.status_label.setStyleSheet("color: #ff995c" if paused else "color: #95dfb6")
+        if self.tray:
+            self.tray.set_paused(paused)
 
     def _on_tray_quit(self):
         """Handle quit from tray."""
@@ -1291,11 +1179,7 @@ class MainWindow(QMainWindow):
     def _on_service_error(self, error: str):
         """Handle service error."""
         logger.error(f"Service error: {error}")
-        self.status_bar.showMessage(f"Error: {error}", 5000)
-
-    def _on_frame_error(self, error: str):
-        """Handle frame processing error."""
-        logger.error(f"Frame error: {error}")
+        self.status_bar.showMessage(f"Error: {error}")
 
     def _edit_gesture(self, name: str):
         """Open gesture editor dialog."""
@@ -1304,9 +1188,7 @@ class MainWindow(QMainWindow):
             dialog = GestureEditorDialog(name, gesture, self.config_manager, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 self.gesture_list.refresh()
-                # Update service recognizer sensitivity
-                if self.service:
-                    self.service.engine.recognizer.set_sensitivity(gesture.sensitivity)
+                self.service.reset_actions()
 
     def _edit_selected_gesture(self):
         """Edit currently selected gesture."""
@@ -1316,23 +1198,17 @@ class MainWindow(QMainWindow):
             self._edit_gesture(name)
 
     def _toggle_selected_gesture(self):
-        """Toggle enabled state of selected gesture."""
         item = self.gesture_list.currentItem()
         if item:
             name = item.data(Qt.ItemDataRole.UserRole)
             gesture = self.config_manager.get_gesture(name)
             if gesture:
-                gesture.enabled = not gesture.enabled
-                self.config_manager.update_gesture(name, gesture)
+                updated = replace(gesture, enabled=not gesture.enabled)
+                if not self.config_manager.update_gesture(name, updated):
+                    QMessageBox.warning(self, "Gesture", "Could not save this gesture.")
+                    return
+                self.service.reset_actions()
                 self.gesture_list.refresh()
-
-    def _toggle_gesture(self, name: str, enabled: bool):
-        """Toggle gesture from list."""
-        gesture = self.config_manager.get_gesture(name)
-        if gesture:
-            gesture.enabled = enabled
-            self.config_manager.update_gesture(name, gesture)
-            self.gesture_list.refresh()
 
     def _reset_all_gestures(self):
         """Reset all gestures to defaults."""
@@ -1342,48 +1218,46 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply == QMessageBox.StandardButton.Yes:
-            self.config_manager.reset_all_gestures()
+            if not self.config_manager.reset_all_gestures():
+                QMessageBox.warning(self, "Gesture", "Could not save the default gestures.")
+                return
+            self.service.reset_actions()
             self.gesture_list.refresh()
             self.status_bar.showMessage("All gestures reset to defaults", 3000)
 
     def _show_settings(self):
         """Show advanced settings dialog."""
+        if self._busy:
+            return
         dialog = SettingsDialog(self.config_manager, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        dialog.exec()
+        if dialog.applied:
+            self.gesture_list.refresh()
             # Restart service if running to apply camera/tracking changes
             was_running = self.service.is_running()
             if was_running:
+                self._restart = True
                 self._stop_service()
-                time.sleep(0.5)
-                self._start_service()
-            self._apply_theme()
             self.status_bar.showMessage("Settings saved", 2000)
 
     def _minimize_to_tray(self):
         """Minimize window to system tray."""
+        if not self.tray:
+            self.showMinimized()
+            return
         self.hide()
         if self.tray:
             self.tray.notify("BetterGesture", "Running in background. Click tray icon to restore.")
 
     def _show_docs(self):
-        """Show documentation."""
+        lines = [f"{g.name} - {POSES.get(g.pose, g.pose)}"
+                 for g in self.config_manager.config.gestures.values()]
         QMessageBox.information(
-            self, "Documentation",
-            "BetterGesture - Hand Gesture Control\n\n"
-            "Predefined Gestures:\n"
-            "1. Play/Pause (Open Palm) → Space\n"
-            "2. Alt+Tab (Index Only) → Alt+Tab\n"
-            "3. Volume Up (Thumb Up) → Volume Up\n"
-            "4. Volume Down (Thumb Down) → Volume Down\n"
-            "5. Mute (Fist) → Volume Mute\n"
-            "6. Next Track (Peace Sign) → Next Track\n"
-            "7. Previous Track (3 Fingers) → Prev Track\n"
-            "8. Screenshot (Pinch 3) → Win+Shift+S\n"
-            "9. Mouse Mode Toggle (Call Sign) → Toggle\n"
-            "10. Scroll Mode (Pinch Hold) → Scroll\n\n"
-            "Edit gestures by double-clicking in the list.\n"
-            "Use 'Capture Keys' to easily set key combinations.\n\n"
-            "GitHub: https://github.com/yourusername/BetterGesture"
+            self, "Your gestures",
+            "Face your palm toward the camera. Hold each pose briefly, then release.\\n\\n"
+            + "\\n".join(lines)
+            + "\\n\\nIn mouse mode, pinch thumb to middle to left-click or ring to right-click."
+              " Double-click a mapping to change its pose or shortcut."
         )
 
     def _show_about(self):
@@ -1412,7 +1286,7 @@ class MainWindow(QMainWindow):
         # Check start settings
         if self.config_manager.config.start_minimized:
             QTimer.singleShot(100, self._minimize_to_tray)
-        elif self.config_manager.config.run_in_background and not self.service.is_running():
+        if self.config_manager.config.run_in_background and not self.service.is_running():
             QTimer.singleShot(500, self._start_service)
 
     def _save_state(self):
@@ -1422,38 +1296,25 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent):
         """Handle window close."""
-        if self.config_manager.config.minimize_to_tray and not self._closing:
+        if self.tray and self.config_manager.config.minimize_to_tray and not self._closing:
             # Minimize to tray instead of closing
             event.ignore()
             self._minimize_to_tray()
         else:
             # Actually closing - always stop service and clean up
             self._closing = True
+            if self._busy or self.service.is_running():
+                event.ignore()
+                if not self._busy:
+                    self._stop_service()
+                return
             self._save_state()
-            
-            # Stop gesture service if running
-            if self.service and self.service.is_running():
-                self._stop_service()
-            
-            # Ensure worker thread is stopped
-            if self.worker_thread and self.worker_thread.isRunning():
-                self.worker_thread.quit()
-                if not self.worker_thread.wait(2000):
-                    logger.warning("Worker thread did not stop gracefully, terminating")
-                    self.worker_thread.terminate()
-                    self.worker_thread.wait(1000)
-            
-            # Stop system tray and wait for its thread
             if self.tray:
                 self.tray.stop()
-                # The tray runs in a daemon thread, but give it a moment to clean up
-                if self.tray._thread and self.tray._thread.is_alive():
-                    self.tray._thread.join(timeout=1.0)
-            
             event.accept()
 
 
-def main():
+def main(config_manager=None):
     """Main entry point."""
     # Enable high DPI scaling
     QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -1472,21 +1333,21 @@ def main():
     app.setApplicationName("BetterGesture")
     app.setApplicationVersion("2.0")
     app.setOrganizationName("BetterGesture")
-    app.setQuitOnLastWindowClosed(False)  # Keep running in tray
+    app.setQuitOnLastWindowClosed(True)
 
     # Set application icon
     icon_path = Path(__file__).parent / "icon.ico"
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
     else:
-        app.setWindowIcon(QIcon.fromTheme("input-gaming"))
+        app.setWindowIcon(QIcon(theme.palm(3)))
 
     # Create and show main window
-    window = MainWindow()
+    window = MainWindow(config_manager)
     window.show()
 
     # Run application
-    sys.exit(app.exec())
+    return app.exec()
 
 
 if __name__ == "__main__":

@@ -2,11 +2,8 @@
 System tray integration for BetterGesture.
 Allows running in background with tray icon and menu.
 """
-import sys
-import os
 import threading
-from typing import Optional, Callable, List
-from pathlib import Path
+from typing import Optional, Callable
 
 try:
     import pystray
@@ -141,7 +138,7 @@ class SystemTray:
             self.icon = None
         self._running = False
         # Wait for the tray thread to finish
-        if self._thread and self._thread.is_alive():
+        if self._thread and self._thread is not threading.current_thread() and self._thread.is_alive():
             self._thread.join(timeout=1.0)
 
     def _create_menu(self) -> "pystray.Menu":

@@ -4,7 +4,7 @@ Handles parsing key combinations and executing them via pyautogui/pynput.
 """
 import pyautogui
 from pynput import keyboard
-from typing import List, Tuple, Optional
+from typing import Iterable, List, Tuple, Optional
 import time
 
 
@@ -76,7 +76,7 @@ class KeyMapper:
 
     def __init__(self):
         self.controller = keyboard.Controller()
-        self._pressed_keys: set = set()
+        self._pressed_keys: List[str] = []
 
     def parse_key_mapping(self, mapping: str) -> List[str]:
         """
@@ -87,101 +87,71 @@ class KeyMapper:
             "alt+tab" -> ["alt", "tab"]
             "win+shift+s" -> ["win", "shift", "s"]
         """
-        if not mapping:
+        if not mapping or not self.validate_mapping(mapping)[0]:
             return []
-
-        # Split by + and normalize
-        parts = mapping.lower().strip().split('+')
-        normalized = []
-
-        for part in parts:
-            part = part.strip()
-            if part in self.SPECIAL_KEYS:
-                normalized.append(self.SPECIAL_KEYS[part])
-            elif len(part) == 1 and part.isalnum():
-                normalized.append(part)
-            else:
-                # Try to find partial match
-                matched = False
-                for key, value in self.SPECIAL_KEYS.items():
-                    if key.startswith(part) or part.startswith(key):
-                        normalized.append(value)
-                        matched = True
-                        break
-                if not matched:
-                    # Unknown key, pass as-is (pyautogui might handle it)
-                    normalized.append(part)
-
-        return normalized
+        keys = [part.strip().lower() for part in mapping.split("+")]
+        return [self.SPECIAL_KEYS.get(key, key) for key in keys]
 
     def execute_key_mapping(self, mapping: str) -> bool:
-        """
-        Execute a key mapping.
-        Returns True if successful.
-        """
+        """Tap keys, releasing temporary modifiers even on a failed press."""
         keys = self.parse_key_mapping(mapping)
         if not keys:
             return False
 
-        try:
-            if len(keys) == 1:
-                # Single key press
-                pyautogui.press(keys[0])
-            else:
-                # Key combination: press modifiers first, then key, then release
-                modifiers = [k for k in keys if k in ('ctrl', 'alt', 'shift', 'win')]
-                regular_keys = [k for k in keys if k not in modifiers]
-
-                # Press modifiers
-                for mod in modifiers:
-                    pyautogui.keyDown(mod)
-
-                # Press regular keys
-                for key in regular_keys:
-                    pyautogui.press(key)
-
-                # Release modifiers
-                for mod in reversed(modifiers):
-                    pyautogui.keyUp(mod)
-
-            return True
-        except Exception as e:
-            print(f"Error executing key mapping '{mapping}': {e}")
+        modifiers = [key for key in keys if key in ("ctrl", "alt", "shift", "win")]
+        held = self._pressed_keys.copy()
+        if not self._set_pressed(held + modifiers):
             return False
+        try:
+            for key in keys:
+                if key not in modifiers:
+                    pyautogui.press(key, _pause=False)
+        except Exception as error:
+            print(f"Error executing key mapping '{mapping}': {error}")
+            return False
+        finally:
+            released = self._set_pressed(held)
+        return released
+
+    def _set_pressed(self, desired: List[str]) -> bool:
+        """Release in reverse order and preserve modifiers shared between actions."""
+        success = True
+        for key in reversed(self._pressed_keys.copy()):
+            if key not in desired:
+                try:
+                    pyautogui.keyUp(key, _pause=False)
+                    self._pressed_keys.remove(key)
+                except Exception as error:
+                    print(f"Error releasing '{key}': {error}")
+                    success = False
+
+        previous = self._pressed_keys.copy()
+        try:
+            for key in desired:
+                if key not in self._pressed_keys:
+                    pyautogui.keyDown(key, _pause=False)
+                    self._pressed_keys.append(key)
+        except Exception as error:
+            print(f"Error holding keys: {error}")
+            self._set_pressed(previous)
+            return False
+        return success
+
+    def sync_held_mappings(self, mappings: Iterable[str]) -> bool:
+        return self._set_pressed([key for mapping in mappings
+                                  for key in self.parse_key_mapping(mapping)])
 
     def hold_key_mapping(self, mapping: str, hold: bool = True) -> bool:
-        """
-        Hold or release a key mapping.
-        Useful for hold-type gestures (e.g., alt+tab hold).
-        """
         keys = self.parse_key_mapping(mapping)
         if not keys:
             return False
-
-        try:
-            if hold:
-                for key in keys:
-                    if key not in self._pressed_keys:
-                        pyautogui.keyDown(key)
-                        self._pressed_keys.add(key)
-            else:
-                for key in keys:
-                    if key in self._pressed_keys:
-                        pyautogui.keyUp(key)
-                        self._pressed_keys.discard(key)
-            return True
-        except Exception as e:
-            print(f"Error holding key mapping '{mapping}': {e}")
-            return False
+        if hold:
+            return self._set_pressed(self._pressed_keys + keys)
+        return self._set_pressed([key for key in self._pressed_keys if key not in keys])
 
     def release_all(self):
         """Release all currently held keys."""
-        for key in list(self._pressed_keys):
-            try:
-                pyautogui.keyUp(key)
-            except:
-                pass
-        self._pressed_keys.clear()
+        self._set_pressed([])
 
     def type_text(self, text: str, interval: float = 0.01):
         """Type a string of text."""
@@ -245,14 +215,12 @@ class KeyMapper:
                 continue
 
             # Check if it's a single alphanumeric character
-            if len(key) == 1 and key.isalnum():
+            if len(key) == 1 and key.isascii() and key.isalnum():
                 continue
 
             # Check if it's a function key
-            if key.startswith('f') and key[1:].isdigit():
-                num = int(key[1:])
-                if 1 <= num <= 24:
-                    continue
+            if key in {f'f{num}' for num in range(1, 25)}:
+                continue
 
             return False, f"Unknown key: '{key}'"
 
@@ -297,7 +265,7 @@ class MouseController:
         self.smooth_y = self.smooth_y * (1 - smoothing) + target_y * smoothing
 
         # Move mouse
-        pyautogui.moveTo(int(self.smooth_x), int(self.smooth_y))
+        pyautogui.moveTo(int(self.smooth_x), int(self.smooth_y), _pause=False)
 
         return (int(self.smooth_x), int(self.smooth_y))
 
@@ -308,7 +276,7 @@ class MouseController:
             return False
 
         try:
-            pyautogui.click(button=button)
+            pyautogui.click(button=button, _pause=False)
             self.last_click_time = now
             return True
         except Exception as e:
@@ -323,7 +291,7 @@ class MouseController:
             scroll_amount = int(self.scroll_accumulator * self.config.mouse.scroll_sensitivity)
 
             if scroll_amount != 0:
-                pyautogui.scroll(scroll_amount)
+                pyautogui.scroll(scroll_amount, _pause=False)
                 self.scroll_accumulator -= scroll_amount / self.config.mouse.scroll_sensitivity
         except Exception as e:
             print(f"Scroll error: {e}")

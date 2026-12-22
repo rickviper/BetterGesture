@@ -6,7 +6,24 @@ import os
 import yaml
 from pathlib import Path
 from typing import Dict, Any, Optional
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, replace
+
+
+POSES = {
+    "open_palm": "Open palm (all five fingers)",
+    "pointing": "Index only",
+    "thumbs_up": "Thumb up, fingers curled",
+    "thumbs_down": "Thumb down, fingers curled",
+    "fist": "Closed fist, thumb tucked",
+    "peace": "Index and middle only",
+    "three_fingers": "Index, middle and ring only",
+    "pinch_three": "Thumb, index and middle tips together",
+    "call_sign": "Thumb and pinky only",
+    "pinch_grab": "Thumb and index touching, other three raised",
+    "rock_on": "Index and pinky only",
+    "four_fingers": "Four fingers, thumb tucked",
+    "finger_gun": "Thumb out and index up",
+}
 
 
 @dataclass
@@ -19,6 +36,7 @@ class GestureConfig:
     gesture_type: str = "static"  # "static", "dynamic", "hold"
     cooldown: float = 1.0
     sensitivity: float = 0.5
+    pose: str = ""
 
 
 @dataclass
@@ -92,6 +110,7 @@ class ConfigManager:
 
     DEFAULT_GESTURES = {
         "play_pause": GestureConfig(
+            pose="open_palm",
             name="Play/Pause",
             description="Open palm (all fingers extended) - Toggle media playback",
             key_mapping="space",
@@ -100,6 +119,7 @@ class ConfigManager:
             sensitivity=0.7
         ),
         "alt_tab": GestureConfig(
+            pose="pointing",
             name="Alt+Tab",
             description="Index finger only - Switch between windows",
             key_mapping="alt+tab",
@@ -108,22 +128,25 @@ class ConfigManager:
             sensitivity=0.8
         ),
         "volume_up": GestureConfig(
+            pose="thumbs_up",
             name="Volume Up",
-            description="Thumb and index up (thumbs up) - Increase volume",
+            description="Thumb up - Increase volume",
             key_mapping="volumeup",
             gesture_type="static",
             cooldown=0.5,
             sensitivity=0.7
         ),
         "volume_down": GestureConfig(
+            pose="thumbs_down",
             name="Volume Down",
-            description="Thumb down, index up - Decrease volume",
+            description="Thumb down - Decrease volume",
             key_mapping="volumedown",
             gesture_type="static",
             cooldown=0.5,
             sensitivity=0.7
         ),
         "mute": GestureConfig(
+            pose="fist",
             name="Mute/Unmute",
             description="Fist (all fingers closed) - Toggle mute",
             key_mapping="volumemute",
@@ -132,6 +155,7 @@ class ConfigManager:
             sensitivity=0.8
         ),
         "next_track": GestureConfig(
+            pose="peace",
             name="Next Track",
             description="Index and middle extended (peace sign) - Next media track",
             key_mapping="nexttrack",
@@ -140,6 +164,7 @@ class ConfigManager:
             sensitivity=0.7
         ),
         "prev_track": GestureConfig(
+            pose="three_fingers",
             name="Previous Track",
             description="Index, middle, ring extended - Previous media track",
             key_mapping="prevtrack",
@@ -148,6 +173,7 @@ class ConfigManager:
             sensitivity=0.7
         ),
         "screenshot": GestureConfig(
+            pose="pinch_three",
             name="Screenshot",
             description="Thumb, index, middle tips touching - Take screenshot",
             key_mapping="win+shift+s",
@@ -156,6 +182,7 @@ class ConfigManager:
             sensitivity=0.6
         ),
         "mouse_mode": GestureConfig(
+            pose="call_sign",
             name="Mouse Mode Toggle",
             description="Call sign (thumb + pinky) - Toggle mouse control",
             key_mapping="",
@@ -164,8 +191,9 @@ class ConfigManager:
             sensitivity=0.8
         ),
         "scroll_mode": GestureConfig(
+            pose="pinch_grab",
             name="Scroll Mode",
-            description="Pinch (thumb + index) hold - Scroll with hand movement",
+            description="Pinch thumb and index with other three raised - Scroll with hand movement",
             key_mapping="",
             gesture_type="hold",
             cooldown=0.3,
@@ -179,7 +207,7 @@ class ConfigManager:
             appdata = os.environ.get('APPDATA', os.path.expanduser('~'))
             config_dir = Path(appdata) / 'BetterGesture'
             config_dir.mkdir(parents=True, exist_ok=True)
-            config_path = config_dir / 'config.yaml'
+            config_path = str(config_dir / 'config.yaml')
 
         self.config_path = Path(config_path)
         self.config = self._load_or_create()
@@ -205,7 +233,7 @@ class ConfigManager:
 
     def _deserialize(self, data: Dict[str, Any]) -> AppConfig:
         """Deserialize YAML data to AppConfig."""
-        config = AppConfig()
+        config = self._create_default()
 
         # Simple fields
         for field_name in ['run_in_background', 'minimize_to_tray', 'start_minimized',
@@ -226,16 +254,25 @@ class ConfigManager:
         # Gestures
         if 'gestures' in data:
             for name, g_data in data['gestures'].items():
-                config.gestures[name] = GestureConfig(**g_data)
-        else:
-            config.gestures = self.DEFAULT_GESTURES.copy()
+                default = config.gestures.get(name)
+                values = asdict(default) if default else {}
+                values.update(g_data)
+                config.gestures[name] = GestureConfig(**values)
 
+        # Never run two shortcuts for one pose, even for hand-edited YAML.
+        assigned = set()
+        for gesture in config.gestures.values():
+            if gesture.pose not in POSES or gesture.pose in assigned:
+                print(f"Disabled {gesture.name}: unknown or duplicate pose {gesture.pose!r}")
+                gesture.enabled = False
+            assigned.add(gesture.pose)
         return config
 
     def save(self) -> bool:
         """Save configuration to file."""
         try:
             data = self._serialize(self.config)
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.config_path, 'w', encoding='utf-8') as f:
                 yaml.dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
             return True
@@ -263,20 +300,32 @@ class ConfigManager:
         """Get a gesture configuration by name."""
         return self.config.gestures.get(name)
 
-    def update_gesture(self, name: str, gesture: GestureConfig) -> bool:
-        """Update a gesture configuration."""
-        if name in self.config.gestures:
-            self.config.gestures[name] = gesture
-            return self.save()
+    def pose_owner(self, pose: str, excluding: str) -> Optional[str]:
+        return next((key for key, g in self.config.gestures.items()
+                     if key != excluding and g.pose == pose), None)
+
+    def update_gesture(self, name: str, gesture: GestureConfig, swap: bool = False) -> bool:
+        """Commit the edit and any confirmed pose swap together."""
+        old = self.config.gestures
+        if name not in old or gesture.pose not in POSES:
+            return False
+        owner = self.pose_owner(gesture.pose, name)
+        if owner and not swap:
+            return False
+        updated = dict(old)
+        if owner:
+            updated[owner] = replace(old[owner], pose=old[name].pose)
+        updated[name] = gesture
+        self.config.gestures = updated
+        if self.save():
+            return True
+        self.config.gestures = old
         return False
 
     def reset_gesture(self, name: str) -> bool:
-        """Reset a gesture to its default configuration."""
-        if name in self.DEFAULT_GESTURES:
-            default = self.DEFAULT_GESTURES[name]
-            self.config.gestures[name] = GestureConfig(**default.__dict__)
-            return self.save()
-        return False
+        if name not in self.DEFAULT_GESTURES:
+            return False
+        return self.update_gesture(name, replace(self.DEFAULT_GESTURES[name]), swap=True)
 
     def reset_all_gestures(self) -> bool:
         """Reset all gestures to defaults."""
